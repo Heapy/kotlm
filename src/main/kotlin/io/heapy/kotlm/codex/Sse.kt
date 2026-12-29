@@ -3,8 +3,6 @@ package io.heapy.kotlm.codex
 import io.heapy.kotlm.json
 import io.heapy.kotlm.obj
 import io.heapy.kotlm.string
-import io.ktor.utils.io.ByteReadChannel
-import io.ktor.utils.io.readLine
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 
@@ -61,22 +59,4 @@ class SseCollector(
             completed
         }
     }
-}
-
-suspend fun collectResponse(
-    channel: ByteReadChannel,
-    maxCharacters: Int = Int.MAX_VALUE,
-    onEvent: (JsonObject) -> Unit = {},
-): JsonObject {
-    val collector = SseCollector(onEvent)
-    var characters = 0
-    while (true) {
-        val line = channel.readLine() ?: break
-        characters += line.length + 1
-        if (characters > maxCharacters) {
-            throw UpstreamProtocolException("Model provider sent more than $maxCharacters characters")
-        }
-        if (!collector.feed(line)) break
-    }
-    return collector.result()
 }

@@ -8,6 +8,10 @@ services:
       KOTLM_ADMIN_KEY: "${KOTLM_ADMIN_KEY:?set KOTLM_ADMIN_KEY in .env}"
       KOTLM_AUTH_FILE: /run/kotlm-secrets/codex_auth.json
       KOTLM_STATE_DIR: /var/lib/kotlm
+      KOTLM_OPENAI_API_KEY_FILE: "${KOTLM_OPENAI_API_KEY_FILE:-}"
+      KOTLM_OPENAI_API_KEY: "${KOTLM_OPENAI_API_KEY:-}"
+      KOTLM_MAX_REQUEST_BYTES: "${KOTLM_MAX_REQUEST_BYTES:-1048576}"
+      KOTLM_UPSTREAM_TIMEOUT_SECONDS: "${KOTLM_UPSTREAM_TIMEOUT_SECONDS:-180}"
       KOTLM_ALLOWED_MODELS: "${KOTLM_ALLOWED_MODELS:-}"
     volumes:
       # The directory is mounted instead of individual Docker secrets so the

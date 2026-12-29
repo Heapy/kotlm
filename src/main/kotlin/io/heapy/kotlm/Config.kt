@@ -20,6 +20,7 @@ data class ClientConfig(
     /** Daily token ceiling; 0 means unlimited. */
     @SerialName("dailyTokens")
     val dailyTokens: Long = 0,
+    val allowPaid: Boolean = true,
 )
 
 @Serializable
@@ -35,16 +36,24 @@ data class KotlmConfig(
     val usageFile: Path,
     val clients: List<ClientConfig>,
     val adminKey: String?,
-    val allowedModels: List<String>,
+    val allowedModels: List<String>?,
     val upstreamTimeoutSeconds: Long,
     val maxRequestBytes: Int,
+    val openAiApiKey: String? = null,
 ) {
-    val clientsByKey: Map<String, ClientConfig> = clients.associateBy(ClientConfig::key)
+    val codexModels = DEFAULT_ALLOWED_MODELS.filter { allowedModels == null || it in allowedModels }
+    val subscriptionModels = (codexModels + listOf(CODEX_IMAGE_MODEL, DICTATION_MODEL))
+        .filter { allowedModels == null || it in allowedModels }
+
+    fun platformKey(client: ClientConfig): String? = openAiApiKey?.takeIf { client.allowPaid }
 }
 
 class ConfigurationException(message: String) : RuntimeException(message)
 
 private fun env(name: String): String? = System.getenv(name)?.trim()?.takeIf(String::isNotEmpty)
+
+internal const val CODEX_IMAGE_MODEL = "gpt-image-2"
+internal const val DICTATION_MODEL = "gpt-4o-transcribe"
 
 internal val DEFAULT_ALLOWED_MODELS = listOf(
     "gpt-6.3-astra",
@@ -58,12 +67,27 @@ internal val DEFAULT_ALLOWED_MODELS = listOf(
     "gpt-5.6-luna",
 )
 
-private fun readAllowedModels(): List<String> =
+private fun readAllowedModels(): List<String>? =
     env("KOTLM_ALLOWED_MODELS")
         ?.split(",")
         ?.map(String::trim)
         ?.filter(String::isNotEmpty)
-        ?: DEFAULT_ALLOWED_MODELS
+        ?.ifEmpty { throw ConfigurationException("KOTLM_ALLOWED_MODELS must contain a model") }
+
+internal fun readPlatformKey(
+    file: String? = env("KOTLM_OPENAI_API_KEY_FILE"),
+    inline: String? = env("KOTLM_OPENAI_API_KEY"),
+): String? {
+    val key = if (file == null) inline ?: return null else try {
+        Path(file).readText().trim()
+    } catch (_: java.io.IOException) {
+        throw ConfigurationException("KOTLM_OPENAI_API_KEY_FILE is not readable")
+    }
+    if (key.isEmpty() || key.any { it.code !in 33..126 }) {
+        throw ConfigurationException("Expected a single non-empty OpenAI API key")
+    }
+    return key
+}
 
 private fun intEnv(name: String, fallback: Int, minimum: Int, maximum: Int): Int {
     val raw = env(name) ?: return fallback
@@ -132,7 +156,8 @@ fun loadConfig(): KotlmConfig {
         clients = readClients(),
         adminKey = env("KOTLM_ADMIN_KEY"),
         allowedModels = readAllowedModels(),
+        openAiApiKey = readPlatformKey(),
         upstreamTimeoutSeconds = intEnv("KOTLM_UPSTREAM_TIMEOUT_SECONDS", 180, 5, 900).toLong(),
-        maxRequestBytes = intEnv("KOTLM_MAX_REQUEST_BYTES", 1_048_576, 1_024, 8_388_608),
+        maxRequestBytes = intEnv("KOTLM_MAX_REQUEST_BYTES", 1_048_576, 1_024, 33_554_432),
     )
 }

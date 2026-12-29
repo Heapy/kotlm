@@ -31,7 +31,7 @@ fun main() {
         module.config.host,
         module.config.port,
         module.config.clients.joinToString { it.name },
-        module.config.allowedModels.joinToString(),
+        module.config.allowedModels?.joinToString() ?: "default",
     )
     if (module.config.adminKey == null) {
         log.warn("KOTLM_ADMIN_KEY is not set: device login and auth status are disabled")

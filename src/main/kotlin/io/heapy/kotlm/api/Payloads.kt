@@ -2,19 +2,19 @@ package io.heapy.kotlm.api
 
 import io.heapy.kotlm.array
 import io.heapy.kotlm.boolean
+import io.heapy.kotlm.codex.UpstreamProtocolException
 import io.heapy.kotlm.int
-import io.heapy.kotlm.json
 import io.heapy.kotlm.long
 import io.heapy.kotlm.obj
 import io.heapy.kotlm.string
 import io.heapy.kotlm.with
 import io.heapy.kotlm.without
-import io.heapy.kotlm.codex.UpstreamProtocolException
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
@@ -39,6 +39,8 @@ private val MODEL_UPGRADES = mapOf(
     "gpt-5.6-terra" to "gpt-6.1-terra",
 )
 
+internal fun codexModel(model: String): String = MODEL_UPGRADES[model] ?: model
+
 private val REJECTED_INPUT_TYPES = setOf(
     "input_audio", "audio", "input_file", "file", "input_image", "image",
     "computer_call_output", "computer_screenshot", "item_reference", "reasoning",
@@ -48,22 +50,20 @@ private val REJECTED_INPUT_KEYS = setOf(
     "audio_url", "encrypted_content", "file_id", "file_url", "image_url", "item_id",
 )
 
-/**
- * The proxy estimates input from request bytes, so it accepts only text. Images or files
- * would consume tokens whose cost is not visible in the request body.
- */
-private fun requireTextOnly(element: JsonElement) {
+private fun requireCodexInput(element: JsonElement) {
     when (element) {
-        is JsonArray -> element.forEach(::requireTextOnly)
+        is JsonArray -> element.forEach(::requireCodexInput)
         is JsonObject -> {
             val type = element.string("type")
+            if (type == "input_image" && element.string("image_url")?.startsWith("data:image/") == true) return
+            if (type == "reasoning" && element.string("encrypted_content") != null) return
             if (type != null && type in REJECTED_INPUT_TYPES) {
-                throw RequestException("Only text model input is supported")
+                throw RequestException("Unsupported Codex input", "unsupported_parameter")
             }
             if (element.keys.any { it in REJECTED_INPUT_KEYS }) {
-                throw RequestException("Only text model input is supported")
+                throw RequestException("Unsupported Codex input", "unsupported_parameter")
             }
-            element.values.forEach(::requireTextOnly)
+            element.values.forEach(::requireCodexInput)
         }
         else -> Unit
     }
@@ -75,20 +75,20 @@ fun normalizeResponsesPayload(
 ): JsonObject {
     val requestedModel = payload.string("model")
         ?: throw RequestException("model is required")
-    val model = MODEL_UPGRADES[requestedModel] ?: requestedModel
+    val model = codexModel(requestedModel)
     if (allowedModels.isNotEmpty() && model !in allowedModels) {
         throw RequestException("Model $model is not allowed; allowed: ${allowedModels.joinToString()}", "model_not_allowed")
     }
     val input = payload["input"] ?: throw RequestException("input is required")
-    if (payload.array("tools")?.isNotEmpty() == true) {
-        throw RequestException("Provider-hosted tools are not supported")
+    if (payload.array("tools")?.any { (it as? JsonObject)?.string("type") !in setOf("function", "web_search") } == true) {
+        throw RequestException("Unsupported Codex tool", "unsupported_parameter")
     }
     for (key in listOf("conversation", "previous_response_id", "prompt")) {
-        if (payload[key] != null && payload[key] !is kotlinx.serialization.json.JsonNull) {
-            throw RequestException("Remote provider context references are not supported")
+        if (payload[key] != null && payload[key] !is JsonNull) {
+            throw RequestException("Remote provider context references are not supported", "unsupported_parameter")
         }
     }
-    requireTextOnly(input)
+    requireCodexInput(input)
 
     val requested = payload.int("max_output_tokens")
     if (requested != null && requested <= 0) throw RequestException("max_output_tokens must be a positive integer")
@@ -141,27 +141,40 @@ private fun normalizeInput(input: JsonElement): JsonElement = when (input) {
 fun chatToResponsesPayload(body: JsonObject): JsonObject {
     val model = body.string("model") ?: throw RequestException("model is required")
     val messages = body.array("messages") ?: throw RequestException("messages are required")
-    requireChatToolsDisabled(body)
-
     val instructions = mutableListOf<String>()
     val input = mutableListOf<JsonObject>()
     messages.forEach { element ->
-        val message = element as? JsonObject
-            ?: throw RequestException("Every message must be a JSON object")
+        val message = element as? JsonObject ?: throw RequestException("Every message must be a JSON object")
         val role = message.string("role") ?: throw RequestException("Every message must have a role")
-        rejectMessageToolCalls(message)
-        val content = chatTextContent(message)
-
+        if (message["function_call"] != null && message["function_call"] !is JsonNull) unsupported("function_call")
         when (role) {
-            "system", "developer" -> instructions += content
-            "user", "assistant" -> input += buildJsonObject {
-                put("role", role)
-                put("content", content)
+            "system", "developer" -> instructions += chatTextContent(message)
+            "user", "assistant" -> {
+                val calls = message.array("tool_calls").orEmpty()
+                if (calls.isNotEmpty() && role != "assistant") throw RequestException("Expected assistant tool calls")
+                if (calls.isEmpty() || (message["content"] != null && message["content"] !is JsonNull)) {
+                    input += buildJsonObject {
+                        put("role", role)
+                        put("content", chatContent(message))
+                    }
+                }
+                for (call in calls) {
+                    if (call !is JsonObject || call.string("type") != "function") unsupported("tool_calls")
+                    val function = call.obj("function") ?: throw RequestException("Missing tool function")
+                    input += buildJsonObject {
+                        put("type", "function_call")
+                        put("call_id", call.string("id") ?: throw RequestException("Missing tool call id"))
+                        put("name", function.string("name") ?: throw RequestException("Missing function name"))
+                        put("arguments", function.string("arguments") ?: throw RequestException("Missing function arguments"))
+                    }
+                }
             }
-            "tool", "function" -> throw RequestException(
-                "Tool messages are not supported",
-                code = "unsupported_parameter",
-            )
+            "tool" -> input += buildJsonObject {
+                put("type", "function_call_output")
+                put("call_id", message.string("tool_call_id") ?: throw RequestException("Missing tool_call_id"))
+                put("output", chatTextContent(message))
+            }
+            "function" -> unsupported("function")
             else -> throw RequestException("Unsupported message role: $role")
         }
     }
@@ -171,6 +184,7 @@ fun chatToResponsesPayload(body: JsonObject): JsonObject {
         put("model", model)
         put("instructions", instructions.joinToString("\n"))
         put("input", JsonArray(input))
+        putChatTools(body)
         body.string("reasoning_effort")?.let {
             put("reasoning", buildJsonObject { put("effort", it); put("summary", "auto") })
         }
@@ -195,47 +209,60 @@ fun chatToResponsesPayload(body: JsonObject): JsonObject {
     }
 }
 
-private fun requireChatToolsDisabled(body: JsonObject) {
-    fun configuredArray(key: String): Boolean = when (val value = body[key]) {
-        null, JsonNull -> false
-        is JsonArray -> value.isNotEmpty()
-        else -> throw RequestException("$key must be an array")
-    }
+private fun unsupported(field: String): Nothing =
+    throw RequestException("Unsupported Codex field: $field", "unsupported_parameter")
 
-    fun explicitlyDisabled(key: String): Boolean = body.string(key) == "none"
-
-    val toolsConfigured = configuredArray("tools")
-    val toolChoicePresent = body["tool_choice"] != null && body["tool_choice"] !is JsonNull
-    if ((toolsConfigured && !explicitlyDisabled("tool_choice")) ||
-        (toolChoicePresent && !explicitlyDisabled("tool_choice"))
-    ) {
-        throw RequestException("tools and tool_choice are not supported", code = "unsupported_parameter")
+private fun JsonObjectBuilder.putChatTools(body: JsonObject) {
+    if (!body.array("functions").isNullOrEmpty() || body["function_call"]?.let { it !is JsonNull } == true) {
+        unsupported("functions")
     }
-
-    val functionsConfigured = configuredArray("functions")
-    val functionChoicePresent = body["function_call"] != null && body["function_call"] !is JsonNull
-    if ((functionsConfigured && !explicitlyDisabled("function_call")) ||
-        (functionChoicePresent && !explicitlyDisabled("function_call"))
-    ) {
-        throw RequestException("functions and function_call are not supported", code = "unsupported_parameter")
+    if (body.string("tool_choice") == "none") return
+    val tools = body.array("tools")
+    if (tools == null && body["tools"] != null && body["tools"] !is JsonNull) throw RequestException("tools must be an array")
+    if (!tools.isNullOrEmpty()) {
+        put("tools", JsonArray(tools.map { tool ->
+            if (tool !is JsonObject || tool.string("type") != "function") unsupported("tools")
+            val function = tool.obj("function") ?: throw RequestException("Missing tool function")
+            if (function.string("name") == null) throw RequestException("Missing tool name")
+            function.with("type" to JsonPrimitive("function"))
+        }))
     }
-
-    if (body["parallel_tool_calls"] != null && body["parallel_tool_calls"] !is JsonNull &&
-        body.boolean("parallel_tool_calls") != false
-    ) {
-        throw RequestException("parallel_tool_calls is not supported", code = "unsupported_parameter")
+    when (val choice = body["tool_choice"]) {
+        null, JsonNull -> Unit
+        is JsonObject -> {
+            if (choice.string("type") != "function") unsupported("tool_choice")
+            put("tool_choice", buildJsonObject {
+                put("type", "function")
+                put("name", choice.obj("function")?.string("name") ?: throw RequestException("Missing tool choice name"))
+            })
+        }
+        else -> put("tool_choice", choice)
     }
+    body.boolean("parallel_tool_calls")?.let { put("parallel_tool_calls", it) }
 }
 
-private fun rejectMessageToolCalls(message: JsonObject) {
-    val tools = message["tool_calls"]
-    if (tools != null && tools !is JsonNull && (tools !is JsonArray || tools.isNotEmpty())) {
-        throw RequestException("Assistant tool calls are not supported", code = "unsupported_parameter")
+private fun chatContent(message: JsonObject): JsonElement {
+    val parts = message.array("content")
+    if (parts == null || parts.none { (it as? JsonObject)?.string("type") == "image_url" }) {
+        return JsonPrimitive(chatTextContent(message))
     }
-    val function = message["function_call"]
-    if (function != null && function !is JsonNull) {
-        throw RequestException("Assistant function calls are not supported", code = "unsupported_parameter")
-    }
+    return JsonArray(parts.map { part ->
+        if (part !is JsonObject) throw RequestException("Every message content part must be a JSON object")
+        when (part.string("type")) {
+            "text" -> part.with("type" to JsonPrimitive("input_text"))
+            "image_url" -> {
+                val image = part.obj("image_url") ?: throw RequestException("Missing image_url")
+                val url = image.string("url") ?: throw RequestException("Missing image URL")
+                if (!url.startsWith("data:image/")) unsupported("image_url")
+                buildJsonObject {
+                    put("type", "input_image")
+                    put("image_url", url)
+                    image.string("detail")?.let { put("detail", it) }
+                }
+            }
+            else -> unsupported("content")
+        }
+    })
 }
 
 private fun chatTextContent(message: JsonObject): String = when (val content = message["content"]) {
@@ -274,8 +301,27 @@ private fun chatUsage(response: JsonObject): JsonObject? {
     }
 }
 
-private fun chatFinishReason(response: JsonObject): String =
-    if (response.string("status") == "incomplete") "length" else "stop"
+private fun chatCalls(response: JsonObject, streaming: Boolean): JsonArray = JsonArray(
+    response.array("output").orEmpty().filterIsInstance<JsonObject>()
+        .filter { it.string("type") == "function_call" }
+        .mapIndexed { index, call ->
+            buildJsonObject {
+                if (streaming) put("index", index)
+                put("id", call.string("call_id") ?: throw UpstreamProtocolException("Missing function call id"))
+                put("type", "function")
+                put("function", buildJsonObject {
+                    put("name", call.string("name") ?: throw UpstreamProtocolException("Missing function name"))
+                    put("arguments", call.string("arguments") ?: "{}")
+                })
+            }
+        },
+)
+
+private fun chatFinishReason(response: JsonObject, calls: JsonArray): String = when {
+    response.string("status") == "incomplete" -> "length"
+    calls.isNotEmpty() -> "tool_calls"
+    else -> "stop"
+}
 
 private fun requireChatResponseSucceeded(response: JsonObject) {
     if (response.string("status") == "failed") {
@@ -287,6 +333,7 @@ private fun requireChatResponseSucceeded(response: JsonObject) {
 
 fun responsesToChatCompletion(response: JsonObject, requestedModel: String, text: String, created: Long): JsonObject {
     requireChatResponseSucceeded(response)
+    val calls = chatCalls(response, streaming = false)
     return buildJsonObject {
         put("id", response.string("id") ?: "chatcmpl_kotlm")
         put("object", "chat.completion")
@@ -302,10 +349,11 @@ fun responsesToChatCompletion(response: JsonObject, requestedModel: String, text
                             "message",
                             buildJsonObject {
                                 put("role", "assistant")
-                                put("content", text)
+                                if (calls.isNotEmpty()) put("tool_calls", calls)
+                                if (calls.isNotEmpty() && text.isEmpty()) put("content", JsonNull) else put("content", text)
                             },
                         )
-                        put("finish_reason", chatFinishReason(response))
+                        put("finish_reason", chatFinishReason(response, calls))
                     },
                 )
             },
@@ -314,71 +362,83 @@ fun responsesToChatCompletion(response: JsonObject, requestedModel: String, text
     }
 }
 
-fun responsesToChatCompletionStream(
-    response: JsonObject,
-    requestedModel: String,
-    events: List<JsonObject>,
-    created: Long,
-    includeUsage: Boolean,
-): String {
-    requireChatResponseSucceeded(response)
-    val id = response.string("id") ?: "chatcmpl_kotlm"
-    val model = response.string("model") ?: requestedModel
+/** Convert deltas as they arrive. Codex may also send only a final response with the entire text. */
+internal class ChatStream(
+    private val requestedModel: String,
+    private val created: Long,
+    private val includeUsage: Boolean,
+) {
+    private var id = "chatcmpl_kotlm"
+    private var model = requestedModel
+    private var sentText = false
+    private var started = false
 
-    fun chunk(delta: JsonObject, finishReason: String? = null): JsonObject = buildJsonObject {
-        put("id", id)
-        put("object", "chat.completion.chunk")
-        put("created", created)
-        put("model", model)
-        put(
-            "choices",
-            buildJsonArray {
-                add(
-                    buildJsonObject {
-                        put("index", 0)
-                        put("delta", delta)
-                        put("finish_reason", finishReason)
-                    },
-                )
-            },
-        )
-        if (includeUsage) put("usage", JsonNull)
+    private fun chunk(delta: JsonObject, reason: String? = null): String {
+        val chunk = buildJsonObject {
+            put("id", id)
+            put("object", "chat.completion.chunk")
+            put("created", created)
+            put("model", model)
+            put("choices", buildJsonArray {
+                add(buildJsonObject {
+                    put("index", 0)
+                    put("delta", delta)
+                    put("finish_reason", reason)
+                })
+            })
+            if (includeUsage) put("usage", JsonNull)
+        }
+        return "data: $chunk\n\n"
     }
 
-    val deltas = events.mapNotNull { event ->
-        when (event.string("type")) {
-            "response.output_text.delta" -> event.string("delta")?.let { "content" to it }
-            "response.refusal.delta" -> event.string("delta")?.let { "refusal" to it }
-            else -> null
-        }
-    }.toMutableList()
-    if (deltas.isEmpty()) {
-        val text = io.heapy.kotlm.outputText(response)
-        if (text.isNotEmpty()) deltas += "content" to text
+    private fun start(): String {
+        if (started) return ""
+        started = true
+        return chunk(buildJsonObject { put("role", "assistant") })
     }
 
-    return buildString {
-        fun appendEvent(value: JsonObject) {
-            append("data: ")
-            append(json.encodeToString(JsonObject.serializer(), value))
-            append("\n\n")
+    fun accept(event: JsonObject): String {
+        if (!started) {
+            event.obj("response")?.let {
+                id = it.string("id") ?: id
+                model = it.string("model") ?: model
+            }
         }
+        val field = when (event.string("type")) {
+            "response.output_text.delta" -> "content"
+            "response.refusal.delta" -> "refusal"
+            else -> return ""
+        }
+        val value = event.string("delta") ?: return ""
+        sentText = true
+        return start() + chunk(buildJsonObject { put(field, value) })
+    }
 
-        appendEvent(chunk(buildJsonObject { put("role", "assistant") }))
-        deltas.forEach { (key, value) -> appendEvent(chunk(buildJsonObject { put(key, value) })) }
-        appendEvent(chunk(buildJsonObject { }, chatFinishReason(response)))
+    fun finish(response: JsonObject): String = buildString {
+        requireChatResponseSucceeded(response)
+        if (!started) {
+            id = response.string("id") ?: id
+            model = response.string("model") ?: model
+        }
+        append(start())
+        if (!sentText) {
+            val text = io.heapy.kotlm.outputText(response)
+            if (text.isNotEmpty()) append(chunk(buildJsonObject { put("content", text) }))
+        }
+        val calls = chatCalls(response, streaming = true)
+        if (calls.isNotEmpty()) append(chunk(buildJsonObject { put("tool_calls", calls) }))
+        append(chunk(buildJsonObject {}, chatFinishReason(response, calls)))
         if (includeUsage) {
             chatUsage(response)?.let { usage ->
-                appendEvent(
-                    buildJsonObject {
-                        put("id", id)
-                        put("object", "chat.completion.chunk")
-                        put("created", created)
-                        put("model", model)
-                        put("choices", buildJsonArray { })
-                        put("usage", usage)
-                    },
-                )
+                val summary = buildJsonObject {
+                    put("id", id)
+                    put("object", "chat.completion.chunk")
+                    put("created", created)
+                    put("model", model)
+                    put("choices", buildJsonArray {})
+                    put("usage", usage)
+                }
+                append("data: $summary\n\n")
             }
         }
         append("data: [DONE]\n\n")

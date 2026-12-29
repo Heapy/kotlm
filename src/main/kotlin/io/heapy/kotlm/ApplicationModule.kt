@@ -51,6 +51,12 @@ class ApplicationModule(
         registry.counter("kotlm.requests", "client", client, "endpoint", endpoint, "outcome", outcome).increment()
     }
 
+    fun countProvider(client: String, endpoint: String, provider: String, reason: String) {
+        registry.counter(
+            "kotlm.provider.requests", "client", client, "endpoint", endpoint, "provider", provider, "reason", reason,
+        ).increment()
+    }
+
     fun countTokens(client: String, input: Long, output: Long) {
         if (input > 0) registry.counter("kotlm.tokens", "client", client, "kind", "input").increment(input.toDouble())
         if (output > 0) registry.counter("kotlm.tokens", "client", client, "kind", "output").increment(output.toDouble())
@@ -73,4 +79,5 @@ private fun HttpClientConfig<*>.upstreamDefaults(config: KotlmConfig) {
     }
     // The proxy parses provider errors and maps them to client responses instead of throwing.
     expectSuccess = false
+    followRedirects = false
 }

@@ -50,8 +50,9 @@ fun outputText(response: JsonObject): String =
 
 fun usageTokens(response: JsonObject): Pair<Long, Long> {
     val usage = response.obj("usage") ?: return 0L to 0L
-    val input = usage.long("input_tokens") ?: usage.long("prompt_tokens") ?: 0L
     val output = usage.long("output_tokens") ?: usage.long("completion_tokens") ?: 0L
+    val input = usage.long("input_tokens") ?: usage.long("prompt_tokens")
+        ?: usage.long("total_tokens")?.let { (it - output).coerceAtLeast(0) } ?: 0L
     return input to output
 }
 

@@ -1,20 +1,6 @@
 # kotlm
 
-An OpenAI-compatible proxy in front of a Codex subscription. One service owns the authentication session, while projects such as kotomka, QA environments, sql-trainer, kotbot, and tgpt access it through a regular OpenAI client with their own keys.
-
-```text
-kotbot ─┐
-tgpt   ─┤   Bearer <project key>     ┌ /v1/responses        ┌ OAuth tokens on disk
-qa     ─┼──────────────────────────▶ │ /v1/chat/completions │ refresh rotation
-sql    ─┘                            └ /v1/models           └ limits, budgets, metrics
-                                              │
-                                              ▼
-                                   chatgpt.com/backend-api/codex
-```
-
-## Why
-
-A Codex subscription uses an OAuth session rather than an API key: a short-lived access token, a refresh token that **rotates after every refresh**, and the headers that the backend expects from Codex CLI. This state cannot be copied across projects because two clients sharing one refresh token invalidate each other's sessions. kotlm keeps the session in one place and gives projects a conventional HTTP API.
+One OpenAI-compatible inference API for a Codex subscription and an optional paid OpenAI Platform project. Clients use the same base URL (`http://kotlm:8080/v1`) and their own kotlm project key regardless of provider. Only kotlm holds upstream credentials.
 
 ## Quick start
 
@@ -26,7 +12,21 @@ cp .env.example .env
 docker compose up -d
 ```
 
-The proxy refuses to start without project keys. The Codex auth file is optional: a clean deployment starts in a degraded readiness state so authorization can be completed through the device-code flow below.
+Configure at least one provider. Without credentials the service starts with degraded readiness so you can complete device login.
+
+- **Subscription** — complete [device login](#subscription-authorization) or supply a Codex auth file.
+- **OpenAI Platform** — put the API key alone in `secrets/openai_api_key`, set `KOTLM_OPENAI_API_KEY_FILE=/run/kotlm-secrets/openai_api_key` in `.env`, and run `docker compose up -d` again. The file must be readable by container UID 10001. A key also works without a subscription.
+
+**Setting a Platform key enables billable requests for every project by default.** Set `"allowPaid": false` on subscription-only projects before enabling the key. Use a dedicated Platform project for trusted clients. Their kotlm keys share the same upstream permissions and resource namespace.
+
+## Routing
+
+1. Authenticate the project and check its rate limit, daily usage, request size, and configured model allowlist once.
+2. Try Codex first for a supported model and request shape. A 401 triggers one OAuth refresh and retry.
+3. Use Platform directly for other operations or when Codex credentials are missing. Switch once on exhausted quota (including 429), an expired subscription, a rejected login, an unavailable endpoint or an explicit unsupported model or parameter error. The next eligible request tries Codex again.
+4. Never retry a timeout, network failure, 5xx, ordinary validation error, or partially generated response on the paid provider. Early SSE quota errors can switch providers before output begins.
+
+Platform receives the original OpenAI request format, including multipart uploads and Chat messages. Both Chat and Responses force `store: false`. Use stateless history for portable conversations. Provider-specific IDs and encrypted reasoning may be unusable across providers. A model missing from Platform can still fail after fallback.
 
 ## Subscription authorization
 
@@ -58,49 +58,43 @@ Check subscription state with `GET /auth/status` using the administrator key, or
 
 | Route | Purpose |
 | --- | --- |
-| `POST /v1/responses` | Primary endpoint: the OpenAI Responses contract, including `text.format` with a strict JSON schema |
-| `POST /v1/chat/completions` | Compatibility for existing SDKs: messages are converted to Responses input and the result is converted back |
-| `GET /v1/models` | List of allowed models |
-| `GET /health` | Readiness; returns 503 until authorization and durable state are available |
-| `GET /live` | Liveness probe for the Docker health check; returns 200 while the process is alive |
-| `GET /metrics` | Prometheus metrics |
+| `POST /v1/responses`, `POST /v1/chat/completions` | Codex first for supported text models, inline images, function calls and structured output. Responses also accepts `web_search`. Platform handles additional features such as remote image URLs. |
+| `POST /v1/images/generations`, `POST /v1/images/edits` | Codex first for compatible `gpt-image-2` requests. Multipart edits support PNG, JPEG and WebP. Other models, masks and extra options use Platform. |
+| `POST /v1/audio/transcriptions` | Plain `gpt-4o-transcribe` JSON output uses Codex dictation first for WAV, MP3, MP4, WebM and Ogg. Dictation chooses its own underlying model. Other options use Platform. |
+| `POST /v1/embeddings`, `/v1/moderations`, `/v1/completions` | Platform |
+| `POST /v1/audio/speech`, `/v1/audio/translations`, `/v1/images/variations` | Platform, including binary responses |
+| `POST /v1/responses/compact`, `/v1/responses/input_tokens` | Platform |
+| `GET /v1/models`, `GET /v1/models/{model}` | Union of the configured Codex catalog and Platform models available to the project, deduplicated by ID |
+| `GET /health` | Checks usage state and configured provider coverage for all clients. Does not verify Platform credentials or remaining quota. |
+| `GET /live`, `GET /metrics` | Docker liveness and Prometheus metrics |
 
-Requests are authorized with the `Authorization: Bearer <project key>` header.
+Send `Authorization: Bearer <project key>` to `/v1/*`. Unlisted routes, including project administration, stored files and batches, are unavailable. Codex backend capabilities depend on the subscription and can change independently of the public API.
 
-The proxy applies these changes to every request:
-
-- `store` is always `false`, so conversations are not retained by the provider;
-- Responses provider tools, references to previous responses (`previous_response_id`, `conversation`, `prompt`), and non-text input are rejected because their token cost cannot be determined from the request body;
-- Chat `content` arrays are accepted when every part has `type: "text"`; images, audio, files, tool calls, and tool messages are rejected explicitly. A `tools` declaration is accepted only when `tool_choice` is `"none"`, which guarantees that no function call is expected;
-- known older model names are upgraded using the table below, then models outside `KOTLM_ALLOWED_MODELS` are rejected so a typo cannot consume the subscription;
-- a string in `input` is wrapped in a list because the OpenAI contract permits a string while Codex responds with `Input must be a list`;
-- `max_output_tokens` **is not sent to the provider** because the subscription responds with `Unsupported parameter`. The value is checked for validity and then discarded, so this parameter cannot limit response length.
+Codex requires list input and SSE, so kotlm wraps string input and adapts the result for each client. Codex ignores output ceilings in this proxy. Platform receives the client's original token limit. Use provider billing controls for spending limits.
 
 ### Models
 
-Leave `KOTLM_ALLOWED_MODELS` empty to use the bundled catalog. The defaults match the visible models in Codex CLI 0.180.0 on December 29, 2026. Availability depends on your subscription and workspace. Use `GET /v1/models` to see the configured list. The proxy does not query the provider for availability.
+With `KOTLM_ALLOWED_MODELS` unset, kotlm tries the [bundled Codex catalog](src/main/kotlin/io/heapy/kotlm/Config.kt) for text and sends other model names to Platform when allowed. To limit both providers, specify a comma-separated allowlist including any embedding, audio or image models you need. A pinned list requires an explicit model even on routes with upstream defaults.
 
-Both request endpoints apply these [Codex migrations](https://learn.chatgpt.com/docs/models) and legacy aliases before checking the allowlist.
+For Responses and Chat, kotlm applies these [Codex migrations](https://learn.chatgpt.com/docs/models) before checking the allowlist. Platform uses the requested model unless the allowlist permits only the upgraded target.
 
-| Requested model | Model sent upstream |
+| Requested model | Codex model |
 | --- | --- |
 | `gpt-5.2`, `gpt-5.3-codex`, `gpt-5.5`, `gpt-5.6-sol` | `gpt-6.2-sol` |
 | `gpt-5.6-terra` | `gpt-6.1-terra` |
 | `gpt-5.4` | `gpt-6-sol` |
 | `gpt-5.4-mini`, `gpt-5.3-codex-spark` | `gpt-6-luna` |
 
-If you pin models in `.env`, replace `gpt-5.6-sol` and `gpt-5.6-terra` with their targets. Only the target grants access. All other names pass through unchanged and must match the allowlist exactly. Chat Completions uses the upstream request model if the provider omits the response model.
-
 ### Streaming
 
-`stream: true` is supported, but events are returned together at the end rather than as they are generated. Responses clients receive provider Responses events; Chat Completions clients receive OpenAI-compatible `chat.completion.chunk` events followed by `data: [DONE]`. `stream_options.include_usage` adds the standard final usage chunk with an empty `choices` array.
+Set `stream: true` to receive SSE as generation proceeds. Chat streams end with `[DONE]`. Set `stream_options.include_usage` to receive the final usage chunk. kotlm requests usage internally even when hiding it from the caller.
 
 ## Project keys, limits, and budgets
 
 ```json
 {
   "clients": [
-    { "name": "sql-trainer", "key": "…", "requestsPerMinute": 30, "dailyTokens": 300000 },
+    { "name": "sql-trainer", "key": "…", "allowPaid": false, "requestsPerMinute": 30, "dailyTokens": 300000 },
     { "name": "kotbot", "key": "…", "requestsPerMinute": 60 }
   ]
 }
@@ -111,7 +105,7 @@ If you pin models in `.env`, replace `gpt-5.6-sol` and `gpt-5.6-terra` with thei
 - `requestsPerMinute` is a sliding in-memory window that starts fresh after a restart.
 - `dailyTokens` is a daily ceiling. Usage is persisted to `KOTLM_USAGE_FILE` and survives restarts; otherwise restarting would reset the limit. Use `0` for no limit.
 
-Both limits are checked before the subscription is contacted.
+Usage combines both providers and is recorded after each response. A request can exceed the remaining allowance. Missing usage, interrupted streams, and operations priced by time or image count can incur costs outside this token counter.
 
 State writes use an atomic replacement when the filesystem supports it and fall back to a regular replacement otherwise. A failed daily-usage write is observable through logs, metrics, and `/health`; projects with a daily ceiling are blocked with `usage_state_unavailable` until a retry succeeds. This prevents a restart from silently restoring an older budget.
 
@@ -122,16 +116,19 @@ State writes use an atomic replacement when the filesystem supports it and fall 
 | `KOTLM_HOST`, `KOTLM_PORT` | `0.0.0.0`, `8080` | Listening address |
 | `KOTLM_CLIENTS_FILE` / `KOTLM_CLIENTS` | — | Project keys as a file or a JSON string; startup fails when neither is provided |
 | `KOTLM_ADMIN_KEY` | — | Key for `/auth/*`; device-code login is disabled when absent |
+| `KOTLM_OPENAI_API_KEY_FILE` / `KOTLM_OPENAI_API_KEY` | — | Optional paid Platform key. File takes precedence. Restart after rotation. |
 | `KOTLM_AUTH_FILE` | `/run/secrets/codex_auth` | Read-only secret file containing tokens |
 | `KOTLM_STATE_DIR` | `/var/lib/kotlm` | Directory for `auth.json` and `usage.json`; **must be writable** |
 | `KOTLM_STATE_FILE`, `KOTLM_USAGE_FILE` | Derived from `STATE_DIR` | Exact paths when the state directory is unsuitable |
-| `KOTLM_ALLOWED_MODELS` | [Bundled catalog](src/main/kotlin/io/heapy/kotlm/Config.kt) | Comma-separated list of models |
+| `KOTLM_ALLOWED_MODELS` | — | Optional comma-separated allowlist for both providers |
 | `KOTLM_UPSTREAM_TIMEOUT_SECONDS` | `180` | Provider request timeout |
-| `KOTLM_MAX_REQUEST_BYTES` | `1048576` | Maximum UTF-8 JSON body size in bytes; accepted range is 1 KiB through 8 MiB |
+| `KOTLM_MAX_REQUEST_BYTES` | `1048576` | Maximum JSON or multipart body size in bytes, from 1 KiB through 32 MiB |
 
 ## Metrics
 
-`kotlm_requests_total{client,endpoint,outcome}`, `kotlm_tokens_total{client,kind}`, `kotlm_upstream_errors_total{code}`, and `kotlm_state_persistence_failures_total{state}`, plus the standard Ktor and JVM metrics.
+Use `kotlm_provider_requests_total{client,endpoint,provider,reason}` to distinguish Codex from paid calls. Platform reasons are `platform_only`, `quota`, `auth` and `unsupported`.
+
+Other counters include `kotlm_requests_total{client,endpoint,outcome}`, `kotlm_tokens_total{client,kind}`, `kotlm_upstream_errors_total{code}`, and `kotlm_state_persistence_failures_total{state}`, plus the standard Ktor and JVM metrics.
 
 ## Development
 

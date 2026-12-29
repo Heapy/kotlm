@@ -4,7 +4,7 @@ import io.heapy.kotlm.api.RequestException
 import io.heapy.kotlm.api.chatToResponsesPayload
 import io.heapy.kotlm.api.normalizeResponsesPayload
 import io.heapy.kotlm.api.responsesToChatCompletion
-import io.heapy.kotlm.api.responsesToChatCompletionStream
+import io.heapy.kotlm.api.ChatStream
 import io.heapy.kotlm.codex.UpstreamProtocolException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -119,9 +119,9 @@ class PayloadsTest {
     }
 
     @Test
-    fun `rejects provider tools and non-text input`() {
+    fun `routes file search remote images and stored context away from Codex`() {
         assertFailsWith<RequestException> {
-            normalize("""{"model":"gpt-6.2-sol","input":"x","tools":[{"type":"web_search"}]}""")
+            normalize("""{"model":"gpt-6.2-sol","input":"x","tools":[{"type":"file_search"}]}""")
         }
         assertFailsWith<RequestException> {
             normalize("""{"model":"gpt-6.2-sol","input":[{"role":"user","content":[{"type":"input_image","image_url":"http://x"}]}]}""")
@@ -183,31 +183,48 @@ class PayloadsTest {
     }
 
     @Test
-    fun `rejects tool requests before converting Chat payload`() {
-        val tools = """[{"type":"function","function":{"name":"lookup"}}]"""
-        val error = assertFailsWith<RequestException> {
-            chatToResponsesPayload(
-                payload("""{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],"tools":$tools}"""),
-            )
-        }
-        assertEquals("unsupported_parameter", error.code)
-
-        assertFailsWith<RequestException> {
-            chatToResponsesPayload(
-                payload(
-                    """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],
-                        "tools":$tools,"tool_choice":"auto"}""",
-                ),
-            )
-        }
-
-        val disabled = chatToResponsesPayload(
-            payload(
-                """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],
-                    "tools":$tools,"tool_choice":"none"}""",
-            ),
-        )
+    fun `maps function tools choices and history and respects disabled tools`() {
+        val tools = """[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]"""
+        val result = chatToResponsesPayload(payload(
+            """{"model":"gpt-6.2-sol","messages":[
+                {"role":"user","content":"x"},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"id1","type":"function","function":{"name":"lookup","arguments":"{}"}}
+                ]},
+                {"role":"tool","tool_call_id":"id1","content":"found"}
+            ],"tools":$tools,"tool_choice":{"type":"function","function":{"name":"lookup"}}}""",
+        ))
+        assertEquals("lookup", (result.array("tools")!!.single() as JsonObject).string("name"))
+        assertEquals("lookup", result.obj("tool_choice")?.string("name"))
+        val input = result.array("input").orEmpty().filterIsInstance<JsonObject>()
+        assertEquals("function_call", input[1].string("type"))
+        assertEquals("id1", input[1].string("call_id"))
+        assertEquals("function_call_output", input[2].string("type"))
+        assertEquals("found", input[2].string("output"))
+        val disabled = chatToResponsesPayload(payload(
+            """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],"tools":$tools,"tool_choice":"none"}""",
+        ))
         assertEquals(null, disabled["tools"])
+    }
+
+    @Test
+    fun `maps function call results to Chat JSON and stream deltas`() {
+        val response = payload("""{"output":[{"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"}]}""")
+        val chat = responsesToChatCompletion(response, "model", "", 1)
+        val choice = chat.array("choices")!!.single() as JsonObject
+        assertEquals("tool_calls", choice.string("finish_reason"))
+        assertEquals(JsonNull, choice.obj("message")?.get("content"))
+        val tool = choice.obj("message")!!.array("tool_calls")!!.single() as JsonObject
+        assertEquals("c", tool.string("id"))
+        assertEquals("lookup", tool.obj("function")?.string("name"))
+        val stream = ChatStream("model", 1, false).finish(response)
+        val chunks = stream.lines().filter { it.startsWith("data: {") }.map {
+            payload(it.removePrefix("data: ")).array("choices")!!.single() as JsonObject
+        }
+        assertEquals("tool_calls", chunks.last().string("finish_reason"))
+        val delta = chunks[1].obj("delta")!!.array("tool_calls")!!.single() as JsonObject
+        assertEquals(0, delta.int("index"))
+        assertEquals(tool, delta.without("index"))
     }
 
     @Test
@@ -259,13 +276,9 @@ class PayloadsTest {
             """{"id":"resp_stream","status":"$status","usage":{"input_tokens":3,"output_tokens":4}}""",
         )
         for (includeUsage in listOf(false, true)) {
-            val stream = responsesToChatCompletionStream(
-                response = response,
-                requestedModel = "gpt-6.2-sol",
-                events = listOf(payload("""{"type":"response.output_text.delta","delta":"hello"}""")),
-                created = 1,
-                includeUsage = includeUsage,
-            )
+            val encoder = ChatStream("gpt-6.2-sol", 1, includeUsage)
+            val delta = payload("""{"type":"response.output_text.delta","delta":"hello"}""")
+            val stream = encoder.accept(delta) + encoder.finish(response)
             val data = stream.lineSequence().filter { it.startsWith("data: ") }
                 .map { it.removePrefix("data: ") }.toList()
             assertEquals("[DONE]", data.last())
@@ -295,7 +308,7 @@ class PayloadsTest {
             responsesToChatCompletion(response, "gpt-6.2-sol", "partial", created = 1)
         }
         assertFailsWith<UpstreamProtocolException> {
-            responsesToChatCompletionStream(response, "gpt-6.2-sol", emptyList(), created = 1, includeUsage = false)
+            ChatStream("gpt-6.2-sol", 1, false).finish(response)
         }
     }
 

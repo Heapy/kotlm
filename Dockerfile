@@ -22,7 +22,7 @@ RUN ./kotlin package
 FROM bellsoft/liberica-openjre-alpine:25 AS runtime
 
 LABEL org.opencontainers.image.title="kotlm" \
-      org.opencontainers.image.description="OpenAI-compatible proxy in front of a Codex subscription" \
+      org.opencontainers.image.description="OpenAI-compatible proxy for Codex and OpenAI Platform" \
       org.opencontainers.image.source="https://github.com/Heapy/kotlm" \
       org.opencontainers.image.licenses="Apache-2.0"
 
