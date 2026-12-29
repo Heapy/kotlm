@@ -17,6 +17,7 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentLength
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.server.application.ApplicationCall
@@ -24,10 +25,15 @@ import io.ktor.server.request.queryString
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondText
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.availableForRead
 import io.ktor.utils.io.readBuffer
-import io.ktor.utils.io.readLine
+import io.ktor.utils.io.writeBuffer
 import io.ktor.utils.io.writeStringUtf8
 import java.io.IOException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -100,32 +106,120 @@ internal suspend fun ApplicationCall.relayNative(
         }
         val channel = upstream.bodyAsChannel()
         respondBytesWriter(type, status) {
-            var usage: JsonObject? = null
-            while (true) {
-                val line = channel.readLine() ?: break
-                var output = line
-                if (line.startsWith("data:") && "usage" in line) {
-                    val event = parseObject(line.substringAfter(':').trim())
-                    val result = event?.obj("response") ?: event
-                    if (result?.obj("usage") != null) usage = result
-                    if (input.hideUsage && event != null && "usage" in event) {
-                        if (event.array("choices")?.isEmpty() == true) continue
-                        output = "data: ${event.without("usage")}"
-                    }
-                }
-                writeStringUtf8(output + "\n")
-                if (line.isEmpty()) flush()
-            }
-            usage?.let { recordUsage(module, client.name, it) }
+            relayNativeEvents(module, client, input, channel)
         }
-        module.countRequest(client.name, endpoint, "streamed")
+    } else if (input.endpoint == Endpoint.SPEECH && !type.match(ContentType.Application.Json)) {
+        val length = upstream.contentLength()
+        val limit = MAX_RESPONSE_BYTES.toLong()
+        if (length != null && length > limit) {
+            module.countStreamFailure(client, input)
+            throw UpstreamProtocolException("OpenAI response too large")
+        }
+        val channel = upstream.bodyAsChannel()
+        respondBytesWriter(type, status, length) {
+            try {
+                // copyTo cancels both channels on a client disconnect, making it look like a provider failure.
+                var copied = 0L
+                while (channel.awaitContent()) {
+                    if (copied == limit) throw UpstreamProtocolException("OpenAI response too large")
+                    val chunk = channel.readBuffer(minOf(channel.availableForRead.toLong(), limit - copied))
+                    copied += chunk.size
+                    writeBuffer(chunk)
+                    flush()
+                }
+                channel.closedCause?.let { throw it }
+                if (length != null && copied != length) throw UpstreamProtocolException("Incomplete audio response")
+            } catch (error: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (error is UpstreamProtocolException || channel.closedCause != null) module.countStreamFailure(client, input)
+                throw error
+            }
+            module.countRequest(client.name, endpoint, "streamed")
+        }
     } else {
         val bytes = upstream.boundedBody()
-        if (type.match(ContentType.Application.Json)) {
-            parseObject(bytes.decodeToString())?.let { recordUsage(module, client.name, it) }
+        val result = if (type.match(ContentType.Application.Json)) parseObject(bytes.decodeToString()) else null
+        if (result != null) recordUsage(module, client.name, result)
+        if (input.endpoint == Endpoint.RESPONSES && result?.string("status") == "failed") {
+            module.countUpstreamError("response_failed")
+            module.countRequest(client.name, endpoint, "upstream_error")
+        } else {
+            module.countRequest(client.name, endpoint, "ok")
         }
-        module.countRequest(client.name, endpoint, "ok")
         respondBytes(bytes, type, status)
+    }
+}
+
+// An SSE event is complete only after its blank line. Never supply a missing separator on EOF.
+private suspend fun ByteReadChannel.readNativeEvent(): List<String>? {
+    val lines = mutableListOf<String>()
+    var remaining = MAX_RESPONSE_BYTES.toLong()
+    while (remaining > 0) {
+        val line = readStreamLine(remaining) ?: return null
+        if (line.isEmpty()) return lines
+        lines += line
+        remaining -= line.length + 1
+    }
+    return null
+}
+
+private suspend fun ByteWriteChannel.relayNativeEvents(
+    module: ApplicationModule,
+    client: ClientConfig,
+    input: InferenceRequest,
+    channel: ByteReadChannel,
+) {
+    val completions = input.endpoint == Endpoint.CHAT || input.endpoint == Endpoint.COMPLETIONS
+    val terminalType = when (input.endpoint) {
+        Endpoint.SPEECH -> "speech.audio.done"
+        Endpoint.TRANSCRIPTIONS -> "transcript.text.done"
+        Endpoint.GENERATIONS -> "image_generation.completed"
+        Endpoint.EDITS -> "image_edit.completed"
+        else -> null
+    }
+    var remaining = if (input.endpoint == Endpoint.GENERATIONS || input.endpoint == Endpoint.EDITS) input.imageCount else 1
+    var usageRecorded = false
+    while (true) {
+        val lines = channel.readNativeEvent() ?: break
+        val data = lines.filter { it.startsWith("data:") }
+        // Avoid parsing large media deltas just to forward them.
+        val inspect = completions || data.any { "usage" in it || "error" in it || (terminalType != null && terminalType in it) }
+        val payload = when {
+            !inspect || data.isEmpty() -> null
+            data.size == 1 -> data.single().substringAfter(':').trim()
+            else -> data.joinToString("\n") { it.substringAfter(':').removePrefix(" ") }.trim()
+        }
+        val done = completions && payload == "[DONE]"
+        val event = if (done || payload == null) null else parseObject(payload) ?: break
+        val result = event?.obj("response") ?: event
+        if (!usageRecorded && result?.obj("usage") != null) {
+            recordUsage(module, client.name, result)
+            usageRecorded = true
+        }
+        val failed = event?.obj("error") != null || event?.string("type") == "error"
+        if (terminalType != null && event?.string("type") == terminalType) {
+            remaining--
+            usageRecorded = false
+        }
+        val finished = failed || done || remaining == 0
+        if (failed) module.countStreamFailure(client, input)
+        else if (finished) module.countRequest(client.name, input.endpoint.label, "streamed")
+        if (!finished && input.hideUsage && event != null && "usage" in event) {
+            if (event.array("choices")?.isEmpty() == true) continue
+            for (line in lines) if (!line.startsWith("data:")) writeStringUtf8("$line\n")
+            writeStringUtf8("data: ${event.without("usage")}\n")
+        } else {
+            for (line in lines) writeStringUtf8("$line\n")
+        }
+        writeStringUtf8("\n")
+        if (finished) return
+        flush()
+    }
+    if (!completions && terminalType == null && channel.closedCause == null) {
+        module.countRequest(client.name, input.endpoint.label, "streamed")
+    } else {
+        module.countStreamFailure(client, input)
+        writeStringUtf8("data: $STREAM_ERROR\n\n")
     }
 }
 
@@ -143,7 +237,8 @@ internal suspend fun ApplicationCall.listModels(module: ApplicationModule, clien
             }
         }
     }
-    if (key != null && (model == null || model !in models)) {
+    fun allowed(id: String) = module.config.allowedModels?.contains(id) != false
+    if (key != null && (model == null || (model !in models && allowed(model)))) {
         try {
             module.httpClient.prepareGet("$PLATFORM/models") { bearerAuth(key) }.execute { upstream ->
                 if (!upstream.status.isSuccess()) throw UpstreamProtocolException("OpenAI model catalog unavailable")
@@ -151,11 +246,11 @@ internal suspend fun ApplicationCall.listModels(module: ApplicationModule, clien
                     ?: throw UpstreamProtocolException("Invalid OpenAI model catalog")
                 for (entry in data.filterIsInstance<JsonObject>()) {
                     val id = entry.string("id") ?: continue
-                    if (module.config.allowedModels?.contains(id) != false) models.putIfAbsent(id, entry)
+                    if (allowed(id)) models.putIfAbsent(id, entry)
                 }
             }
         } catch (error: Exception) {
-            if (error !is IOException && error !is UpstreamProtocolException || !subscription) throw error
+            if (model != null || models.isEmpty() || (error !is IOException && error !is UpstreamProtocolException)) throw error
             module.countUpstreamError("model_catalog")
         }
     }

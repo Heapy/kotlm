@@ -1,5 +1,7 @@
 package io.heapy.kotlm
 
+import com.sun.net.httpserver.HttpServer
+import io.heapy.kotlm.codex.CodexCredentials
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.engine.mock.toByteArray
@@ -19,13 +21,17 @@ import io.ktor.http.headersOf
 import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readByteArray
 import io.ktor.utils.io.readLine
 import io.ktor.utils.io.writeStringUtf8
 import java.io.IOException
+import java.net.InetSocketAddress
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.withTimeout
@@ -35,6 +41,7 @@ private const val KEY = "project-0123456789"
 private const val PLATFORM_KEY = "server-paid-key"
 private const val TEXT = """{"model":"gpt-6.2-sol","input":"Hello"}"""
 private const val CHAT = """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"Hello"}]}"""
+private val chatStream = CHAT.dropLast(1) + ""","stream":true}"""
 private const val RESULT = """{"id":"paid","usage":{"input_tokens":3,"output_tokens":5}}"""
 private const val STREAM = """{"model":"gpt-6.2-sol","input":"Hello","stream":true}"""
 private const val DELTA = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\",\"sequence_number\":7}\n\n"
@@ -48,7 +55,7 @@ private fun upload(model: String, field: String = "file", mime: String = "audio/
 
 class ProviderRoutingTest {
     private fun ApplicationTestBuilder.setup(
-        engine: MockEngine,
+        engine: MockEngine?,
         subscription: Boolean = true,
         config: KotlmConfig.() -> KotlmConfig = { this },
     ): ApplicationModule {
@@ -174,6 +181,138 @@ class ProviderRoutingTest {
     }
 
     @Test
+    fun `only empty preambles allow a paid retry on subscription rejection`() = testApplication {
+        var preamble = ""
+        var code = ""
+        val engine = MockEngine {
+            if (it.url.host == "api.openai.com") respond(RESULT)
+            else respond(preamble + """data: {"type":"response.failed","response":{"status":"failed","output":[],"error":{"code":"$code"}}}""" + "\n\n",
+                headers = sseHeaders)
+        }
+        setup(engine)
+        for ((type, reason) in listOf("codex.response.metadata" to "credit_balance_exhausted",
+            "response.metadata" to "slow_down", "response.created" to "usage_not_included")) {
+            preamble = """data: {"type":"$type"}""" + "\n\n"
+            code = reason
+            assertEquals(RESULT, send(body = STREAM).bodyAsText())
+            assertEquals(listOf("codex.test", "api.openai.com"), engine.requestHistory.takeLast(2).map { it.url.host })
+        }
+        for (start in listOf(DELTA, """data: {"type":"response.in_progress","response":{"usage":{"input_tokens":2}}}""" + "\n\n",
+            """data: {"type":"response.metadata","response":{"output":[{}]}}""" + "\n\n")) {
+            preamble = start
+            code = "credit_balance_exhausted"
+            assertContains(send(body = STREAM).bodyAsText(), "response.failed")
+        }
+        assertEquals(9, engine.requestHistory.size)
+    }
+
+    @Test
+    fun `explicit defaults and disabled legacy functions stay on the subscription`() {
+        for (paid in listOf(true, false)) testApplication {
+            val engine = MockEngine {
+                val body = json.parseToJsonElement(it.body.toByteArray().decodeToString()) as JsonObject
+                if (it.url.host == "api.openai.com") {
+                    assertEquals(2, body.int("n"))
+                    respond(RESULT)
+                } else {
+                    assertTrue(body.keys.none { key -> key in listOf("n", "functions", "function_call", "prompt") })
+                    respond(sseResponse(), headers = sseHeaders)
+                }
+            }
+            setup(engine) { copy(clients = listOf(ClientConfig("project", KEY, allowPaid = paid))) }
+            assertEquals(200, send(body = TEXT.dropLast(1) + ""","prompt":null}""").status.value)
+            val defaults = listOf(
+                """"n":1""",
+                """"function_call":"none","functions":[{"name":"lookup"}]""",
+                """"temperature":1.0,"top_p":1,"presence_penalty":0,"frequency_penalty":0.0,"logprobs":false""",
+                """"modalities":["text"],"service_tier":"auto"""",
+            )
+            for (extra in defaults) {
+                assertEquals(200, send("chat/completions", CHAT.dropLast(1) + ",$extra}").status.value)
+            }
+            assertEquals(List(1 + defaults.size) { "codex.test" }, engine.requestHistory.map { it.url.host })
+            assertEquals(if (paid) 200 else 400, send("chat/completions", CHAT.dropLast(1) + ""","n":2}""").status.value)
+            assertEquals(defaults.size + if (paid) 2 else 1, engine.requestHistory.size)
+        }
+    }
+
+    @Test
+    fun `nondefault chat options reach Platform intact`() = testApplication {
+        val engine = MockEngine { respond(RESULT) }
+        setup(engine)
+        val options = listOf(
+            """"temperature":0.2""", """"top_p":0.5""", """"logprobs":true""", """"presence_penalty":1""",
+            """"modalities":["text","audio"],"audio":{"voice":"alloy","format":"wav"}""",
+        )
+        for (option in options) {
+            assertEquals(RESULT, send("chat/completions", CHAT.dropLast(1) + ",$option}").bodyAsText())
+            val request = engine.requestHistory.last()
+            assertEquals("api.openai.com", request.url.host)
+            assertContains(request.body.toByteArray().decodeToString(), option)
+        }
+    }
+
+    @Test
+    fun `Platform preserves valid chat histories outside the Codex adapter`() = testApplication {
+        val histories = listOf(
+            """[{"role":"developer","content":"Introduce yourself"}]""",
+            """[{"role":"assistant","content":null,"refusal":"No"},{"role":"user","content":"Why?"}]""",
+            """[{"role":"assistant","tool_calls":[{"id":"a","type":"custom","custom":{"name":"run","input":"now"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}]""",
+        )
+        val engine = MockEngine { respond(RESULT) }
+        setup(engine)
+        for (messages in histories) {
+            val body = """{"model":"gpt-6.2-sol","messages":$messages}"""
+            assertEquals(RESULT, send("chat/completions", body).bodyAsText())
+            val request = engine.requestHistory.last()
+            assertEquals("api.openai.com", request.url.host)
+            assertContains(request.body.toByteArray().decodeToString(), messages)
+        }
+        assertEquals(400, send("chat/completions", """{"model":"gpt-6.2-sol","messages":[]}""").status.value)
+        assertEquals(400, send("chat/completions", CHAT.dropLast(1) + ""","functions":{"name":"lookup"}}""").status.value)
+        assertEquals(histories.size, engine.requestHistory.size)
+    }
+
+    @Test
+    fun `malformed tool calls are rejected before converting or routing the message`() = testApplication {
+        val engine = MockEngine { error("invalid tool history must not reach a provider") }
+        setup(engine)
+        val invalid = listOf(
+            """{"role":"assistant","content":"Hi","tool_calls":{"id":"a"}}""",
+            """{"role":"assistant","content":null,"refusal":"No","tool_calls":{}}""",
+            """{"role":"assistant","content":null,"refusal":"No","tool_calls":[{"id":"a","type":"function","function":{"name":"lookup"}}]}""",
+            """{"role":"assistant","audio":{"id":"a"},"tool_calls":[{"id":"b","type":"function","function":{"arguments":"{}"}}]}""",
+            """{"role":"system","content":"Assist","tool_calls":{}}""",
+            """{"role":"developer","content":"Assist","tool_calls":[{"id":"a"}]}""",
+        )
+        for (message in invalid) {
+            val body = """{"model":"gpt-6.2-sol","messages":[$message,{"role":"user","content":"Hi"}]}"""
+            assertEquals(400, send("chat/completions", body).status.value, message)
+        }
+        assertTrue(engine.requestHistory.isEmpty())
+    }
+
+    @Test
+    fun `Codex validation errors retain bounded details and authentication errors stay private`() = testApplication {
+        var validation = true
+        val engine = MockEngine {
+            if (validation) respond("""{"error":{"code":"context_length_exceeded","param":"input","message":"${"x".repeat(500)}"}}""",
+                HttpStatusCode.BadRequest)
+            else respond("""{"error":{"type":"authentication_error","message":"private"}}""", HttpStatusCode.UnprocessableEntity)
+        }
+        setup(engine)
+        val response = send()
+        assertEquals(400, response.status.value)
+        val error = (json.parseToJsonElement(response.bodyAsText()) as JsonObject).obj("error")
+        assertEquals("context_length_exceeded", error?.string("code"))
+        assertEquals("input", error?.string("param"))
+        assertEquals(300, error?.string("message")?.length)
+        validation = false
+        assertFalse("private" in send().bodyAsText())
+        assertEquals(listOf("codex.test", "codex.test"), engine.requestHistory.map { it.url.host })
+    }
+
+    @Test
     fun `native embeddings and unsupported features go directly to Platform`() = testApplication {
         val app = setup(MockEngine {
             assertEquals("api.openai.com", it.url.host)
@@ -214,6 +353,56 @@ class ProviderRoutingTest {
         assertContains(quota.bodyAsText(), "insufficient_quota")
     }
 
+    private suspend fun ApplicationTestBuilder.streamSpeech(
+        afterFirstBytes: suspend (ByteChannel, ByteReadChannel) -> Unit,
+    ): ApplicationModule {
+        val stream = ByteChannel(autoFlush = true)
+        val headers = headersOf("Content-Type" to listOf("audio/mpeg"), "Content-Length" to listOf("8"))
+        val app = setup(MockEngine { respond(stream, headers = headers) })
+        stream.writeStringUtf8("head")
+        withTimeout(5000) {
+            client.preparePost("/v1/audio/speech") {
+                header(HttpHeaders.Authorization, "Bearer $KEY")
+                contentType(ContentType.Application.Json)
+                setBody("""{"model":"gpt-4o-mini-tts","input":"hi","voice":"alloy"}""")
+            }.execute {
+                assertEquals("audio/mpeg", it.contentType().toString())
+                val audio = it.bodyAsChannel()
+                assertEquals("head", audio.readByteArray(4).decodeToString())
+                afterFirstBytes(stream, audio)
+            }
+        }
+        return app
+    }
+
+    @Test
+    fun `binary speech reaches the client before the upstream finishes`() = testApplication {
+        streamSpeech { stream, audio ->
+            stream.writeStringUtf8("tail")
+            stream.flushAndClose()
+            assertEquals("tail", audio.readByteArray(4).decodeToString())
+        }
+    }
+
+    @Test
+    fun `interrupted binary speech aborts delivery and counts one provider failure`() = testApplication {
+        val app = streamSpeech { stream, audio ->
+            stream.cancel(IOException("connection reset"))
+            assertFailsWith<IOException> { audio.readByteArray(4) }
+        }
+        assertStreamFailure(app)
+    }
+
+    @Test
+    fun `declared oversized speech is rejected before sending audio`() = testApplication {
+        val headers = headersOf("Content-Type" to listOf("audio/mpeg"), "Content-Length" to listOf("67108865"))
+        val app = setup(MockEngine { respond("data", headers = headers) })
+        val result = send("audio/speech")
+        assertEquals(502, result.status.value)
+        assertContains(result.bodyAsText(), "invalid_upstream_response")
+        assertStreamFailure(app)
+    }
+
     @Test
     fun `platform streams count final usage without injecting it into default chat chunks`() = testApplication {
         val app = setup(MockEngine {
@@ -228,6 +417,17 @@ class ProviderRoutingTest {
         val usage = send("chat/completions", body.dropLast(1) + ""","stream_options":{"include_usage":true}}""")
         assertContains(usage.bodyAsText(), "completion_tokens")
         assertEquals(8, app.usage.consumed("project"))
+    }
+
+    @Test
+    fun `usage injection never overwrites malformed stream options`() = testApplication {
+        val engine = MockEngine { error("malformed options must not be sent upstream") }
+        setup(engine, subscription = false)
+        for (options in listOf("\"verbose\"", """{"include_usage":"false"}""")) {
+            val body = chatStream.dropLast(1) + ""","stream_options":$options}"""
+            assertEquals(400, send("chat/completions", body).status.value)
+        }
+        assertTrue(engine.requestHistory.isEmpty())
     }
 
     @Test
@@ -272,9 +472,11 @@ class ProviderRoutingTest {
         setup(engine)
         assertEquals(200, send("images/generations", """{"model":"gpt-image-2","prompt":"cat"}""").status.value)
         assertEquals(200, send("images/edits", upload("gpt-image-2", "image[]", "image/png"), multipart).status.value)
+        val png = upload("gpt-image-2", "image", "application/octet-stream").replace("filename=\"file\"", "filename=\"source.png\"")
+        assertEquals(200, send("images/edits", png, multipart).status.value)
         assertContains(send("audio/transcriptions", upload("gpt-4o-transcribe"), multipart).bodyAsText(), "hello")
         assertEquals(200, send(body = """{"model":"gpt-6.2-sol","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}],"tools":[{"type":"function","name":"read"}]}""").status.value)
-        assertEquals(4, engine.requestHistory.size)
+        assertEquals(5, engine.requestHistory.size)
     }
 
     @Test
@@ -289,6 +491,53 @@ class ProviderRoutingTest {
             }
         })
         assertContains(send("audio/transcriptions", original, multipart).bodyAsText(), "done")
+    }
+
+    @Test
+    fun `common recording types use Codex with a canonical media type`() {
+        for (paid in listOf(true, false)) testApplication {
+            val types = listOf(
+                Triple("audio/x-wav", "WAV", "audio/wav"),
+                Triple("application/octet-stream", "WAV", "audio/wav"),
+                Triple("audio/vnd.wave", "wav", "audio/wav"),
+                Triple("video/mp4", "mp4", "audio/mp4"),
+                Triple("audio/m4a", "m4a", "audio/mp4"),
+                Triple("audio/mp4a-latm", "m4a", "audio/mp4"),
+                Triple("video/webm", "webm", "audio/webm"),
+                Triple("application/ogg", "ogg", "audio/ogg"),
+            )
+            val expected = types.iterator()
+            val engine = MockEngine {
+                assertEquals("codex.test", it.url.host)
+                val body = it.body.toByteArray().decodeToString()
+                assertContains(body, expected.next().third)
+                respond("""{"text":"ok"}""")
+            }
+            setup(engine) { copy(clients = listOf(ClientConfig("project", KEY, allowPaid = paid))) }
+            for ((type, extension) in types) {
+                val body = upload("gpt-4o-transcribe", mime = type).replace("filename=\"file\"", "filename=\"voice.$extension\"")
+                assertEquals(200, send("audio/transcriptions", body, multipart).status.value)
+            }
+            assertEquals(types.size, engine.requestHistory.size)
+        }
+    }
+
+    @Test
+    fun `repeated multipart array options are preserved but duplicate models are rejected`() = testApplication {
+        fun field(name: String, value: String) =
+            "--TestBoundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"
+        val body = field("response_format", "verbose_json") + field("timestamp_granularities[]", "word") +
+            field("timestamp_granularities[]", "segment") + upload("whisper-1")
+        val engine = MockEngine {
+            assertEquals("api.openai.com", it.url.host)
+            assertEquals("TestBoundary", it.body.contentType?.parameter("boundary"))
+            assertContentEquals(body.encodeToByteArray(), it.body.toByteArray())
+            respond("""{"text":"ok"}""")
+        }
+        setup(engine) { copy(allowedModels = listOf("whisper-1")) }
+        assertEquals(200, send("audio/transcriptions", body, multipart).status.value)
+        assertEquals(400, send("audio/transcriptions", field("model", "blocked") + body, multipart).status.value)
+        assertEquals(1, engine.requestHistory.size)
     }
 
     private fun assertStreamFailure(app: ApplicationModule, count: Int = 1) {
@@ -359,6 +608,182 @@ class ProviderRoutingTest {
     }
 
     @Test
+    fun `terminal Responses settle usage without waiting for a transport close`() {
+        for (subscription in listOf(true, false)) testApplication {
+            val streams = List(if (subscription) 3 else 2) { ByteChannel(autoFlush = true) }
+            val upstream = streams.iterator()
+            val engine = MockEngine { respond(upstream.next(), headers = sseHeaders) }
+            val app = setup(engine, subscription = subscription)
+            val completed = sseResponse().substringBefore("data: [DONE]")
+            withTimeout(5000) {
+                streams[0].writeStringUtf8(DELTA + completed)
+                val response = send(body = STREAM).bodyAsText()
+                assertContains(response, "response.completed")
+                assertFalse("stream_failed" in response)
+                assertEquals(18L, app.usage.consumed("project"))
+                streams[1].writeStringUtf8(completed.replace("completed", "incomplete"))
+                assertContains(send(body = STREAM).bodyAsText(), "response.incomplete")
+                assertEquals(36L, app.usage.consumed("project"))
+                if (subscription) {
+                    streams[2].writeStringUtf8(DELTA + completed)
+                    assertTrue(send("chat/completions", chatStream).bodyAsText().endsWith("data: [DONE]\n\n"))
+                    assertEquals(54L, app.usage.consumed("project"))
+                }
+            }
+            assertEquals(null, app.registry.find("kotlm.requests").tag("outcome", "upstream_error").counter())
+        }
+    }
+
+    @Test
+    fun `CIO request deadline interrupts a live stream even with upstream keepalives`() = testApplication {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/codex/responses") { exchange ->
+            check(exchange.requestBody.readBytes().isNotEmpty())
+            exchange.responseHeaders.add("Content-Type", "text/event-stream")
+            exchange.sendResponseHeaders(200, 0)
+            exchange.responseBody.use { stream ->
+                stream.write(DELTA.encodeToByteArray())
+                repeat(120) {
+                    stream.write(": keepalive\n\n".encodeToByteArray())
+                    stream.flush()
+                    Thread.sleep(50)
+                }
+            }
+        }
+        server.start()
+        val app = setup(null, subscription = false) { copy(openAiApiKey = null, upstreamTimeoutSeconds = 1) }
+        try {
+            app.tokenManager.store(CodexCredentials("local", "refresh", "http://127.0.0.1:${server.address.port}/codex"))
+            val response = withTimeout(5000) { send(body = STREAM).bodyAsText() }
+            assertTrue(response.startsWith(DELTA), response)
+            assertContains(response, ": keepalive")
+            assertEquals(1, response.lines().count { "stream_failed" in it })
+            assertFalse("[DONE]" in response)
+            assertStreamFailure(app)
+        } finally {
+            app.httpClient.close()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `native completions finish and record usage at DONE even if upstream stays open`() = testApplication {
+        val stream = ByteChannel(autoFlush = true)
+        val app = setup(MockEngine { respond(stream, headers = sseHeaders) }, subscription = false)
+        stream.writeStringUtf8("data: {\"choices\":[{}],\"usage\":null}\n\n" +
+            "data: {\"choices\":[],\"usage\":{\"total_tokens\":5}}\n\ndata: [DONE]\n\n")
+        val response = withTimeout(5000) { send("chat/completions", chatStream).bodyAsText() }
+        assertTrue(response.endsWith("data: [DONE]\n\n"))
+        assertFalse("usage" in response)
+        assertEquals(5L, app.usage.consumed("project"))
+        assertEquals(1.0, app.registry.get("kotlm.requests").tag("outcome", "streamed").counter().count())
+    }
+
+    @Test
+    fun `speech SSE stops on a complete audio done event and rejects truncated events`() = testApplication {
+        val stream = ByteChannel(autoFlush = true)
+        val delta = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n"
+        val done = "event: speech.audio.done\ndata: {\"type\":\"speech.audio.done\",\"usage\":{\"total_tokens\":8}}\n\n"
+        val body = """{"model":"gpt-4o-mini-tts","input":"Hi","voice":"alloy","stream_format":"sse"}"""
+        val partial = listOf(delta, delta + done.dropLast(1)).iterator()
+        val app = setup(MockEngine {
+            if (partial.hasNext()) respond(partial.next(), headers = sseHeaders)
+            else respond(stream, headers = sseHeaders)
+        }, subscription = false)
+        repeat(2) {
+            val text = send("audio/speech", body).bodyAsText()
+            assertTrue(text.startsWith(delta))
+            assertFalse("speech.audio.done" in text)
+            assertEquals(1, text.lines().count { "stream_failed" in it })
+        }
+        assertStreamFailure(app, 2)
+        assertEquals(0L, app.usage.consumed("project"))
+        stream.writeStringUtf8(delta + done)
+        assertEquals(delta + done, withTimeout(5000) { send("audio/speech", body).bodyAsText() })
+        assertEquals(8L, app.usage.consumed("project"))
+        assertEquals(1.0, app.registry.get("kotlm.requests").tag("outcome", "streamed").counter().count())
+    }
+
+    @Test
+    fun `native media streams account for usage without a Chat terminator`() = testApplication {
+        val transcript = ByteChannel(autoFlush = true)
+        val done = "data: {\"type\":\"transcript.text.done\",\"text\":\"ok\",\"usage\":{\"input_tokens\":14,\"output_tokens\":45}}\n\n"
+        val image = "data: {\"type\":\"image_generation.completed\",\"usage\":{\"total_tokens\":10}}\n\n"
+        val app = setup(MockEngine {
+            if (it.url.encodedPath.endsWith("transcriptions")) respond(transcript, headers = sseHeaders)
+            else respond(image, headers = sseHeaders)
+        }, subscription = false)
+        val body = "--TestBoundary\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n" + upload("gpt-4o-transcribe")
+        transcript.writeStringUtf8(done)
+        assertEquals(done, withTimeout(5000) { send("audio/transcriptions", body, multipart).bodyAsText() })
+        assertEquals(59L, app.usage.consumed("project"))
+        assertEquals(image, send("images/generations", """{"model":"gpt-image-2","stream":true,"prompt":"cat"}""").bodyAsText())
+        assertEquals(69L, app.usage.consumed("project"))
+        assertEquals(null, app.registry.find("kotlm.requests").tag("outcome", "upstream_error").counter())
+    }
+
+    @Test
+    fun `media streams signal an interrupted transcript or partial image`() = testApplication {
+        val app = setup(MockEngine {
+            val type = if (it.url.encodedPath.endsWith("transcriptions")) "transcript.text.delta" else "image_generation.partial_image"
+            respond("data: {\"type\":\"$type\"}\n\ndata: {\"type\":\"$type\",\"cut\":\"", headers = sseHeaders)
+        }, subscription = false)
+        val body = "--TestBoundary\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n" + upload("gpt-4o-transcribe")
+        val transcript = send("audio/transcriptions", body, multipart)
+        val image = send("images/generations", """{"model":"gpt-image-2","stream":true,"prompt":"cat"}""")
+        for (response in listOf(transcript, image)) {
+            val text = response.bodyAsText()
+            assertEquals(1, text.lines().count { "stream_failed" in it })
+            assertFalse("\"cut\"" in text)
+            assertFalse("[DONE]" in text)
+        }
+        assertEquals(2.0, app.registry.get("kotlm.upstream.errors").tag("code", "stream_failed").counter().count())
+        assertEquals(null, app.registry.find("kotlm.requests").tag("outcome", "streamed").counter())
+    }
+
+    @Test
+    fun `streaming image edits wait for all requested images and preserve usage for each`() = testApplication {
+        val stream = ByteChannel(autoFlush = true)
+        val app = setup(MockEngine { respond(stream, headers = sseHeaders) })
+        fun field(name: String, value: String) =
+            "--TestBoundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"
+        val body = field("n", "2") + field("stream", "true") + upload("gpt-image-2", "image", "image/png")
+        val events = listOf(10, 12).joinToString("") {
+            "data: {\"type\":\"image_edit.completed\",\"usage\":{\"total_tokens\":$it}}\n\n"
+        }
+        stream.writeStringUtf8(events)
+        assertEquals(events, withTimeout(5000) { send("images/edits", body, multipart).bodyAsText() })
+        assertEquals(22L, app.usage.consumed("project"))
+        assertEquals(1.0, app.registry.get("kotlm.requests").tag("outcome", "streamed").counter().count())
+    }
+
+    @Test
+    fun `native Chat and Completions distinguish truncation and provider failures from success`() {
+        for (path in listOf("chat/completions", "completions")) testApplication {
+            val delta = "data: {\"choices\":[{}]}\n\n"
+            val error = "data: {\"error\":{\"code\":\"server_error\"}}\n\n"
+            val endings = listOf("", "data: invalid\n\n", "data: {\"choices\":[],\"usage\":{\"total_tokens\":4}}\n\n",
+                "data: [DONE]\n", error + "data: [DONE]\n\n").iterator()
+            val engine = MockEngine {
+                if (it.url.host == "codex.test") respond("", HttpStatusCode.TooManyRequests)
+                else respond(delta + endings.next(), headers = sseHeaders)
+            }
+            val app = setup(engine)
+            val request = if (path == "chat/completions") chatStream else """{"model":"davinci-002","prompt":"Hi","stream":true}"""
+            repeat(4) {
+                val result = send(path, request).bodyAsText()
+                assertTrue(result.startsWith(delta))
+                assertContains(result, "stream_failed")
+                assertFalse("[DONE]" in result)
+            }
+            assertEquals(delta + error, send(path, request).bodyAsText())
+            assertStreamFailure(app, 5)
+            assertEquals(4L, app.usage.consumed("project"))
+            assertEquals(5, engine.requestHistory.count { it.url.host == "api.openai.com" })
+        }
+    }
+
+    @Test
     fun `Responses forwards provider failures once and records reported usage without replay`() = testApplication {
         val quota = "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\"}\n\n"
         val failures = listOf(quota, failedSseResponse()).iterator()
@@ -369,6 +794,22 @@ class ProviderRoutingTest {
         assertEquals(4L, app.usage.consumed("project"))
         assertStreamFailure(app, 2)
         assertEquals(listOf("codex.test", "codex.test"), engine.requestHistory.map { it.url.host })
+    }
+
+    @Test
+    fun `failed JSON Responses preserve the result and count reported usage as an upstream failure`() {
+        for (subscription in listOf(true, false)) testApplication {
+            val app = setup(MockEngine {
+                if (subscription) respond(failedSseResponse(), headers = sseHeaders)
+                else respond("""{"status":"failed","usage":{"total_tokens":4}}""")
+            }, subscription = subscription)
+            val result = send()
+            assertEquals(200, result.status.value)
+            assertEquals("failed", (json.parseToJsonElement(result.bodyAsText()) as JsonObject).string("status"))
+            assertEquals(4L, app.usage.consumed("project"))
+            assertEquals(1.0, app.registry.get("kotlm.requests").tag("outcome", "upstream_error").counter().count())
+            assertEquals(null, app.registry.find("kotlm.requests").tag("outcome", "ok").counter())
+        }
     }
 
     @Test
@@ -425,6 +866,46 @@ class ProviderRoutingTest {
         assertTrue(engine.requestHistory.isEmpty())
         assertEquals(404, model("not-allowed").status.value)
         assertEquals(200, model("text-embedding-3-small").status.value)
+    }
+
+    @Test
+    fun `readiness requires some allowed provider for every project`() = testApplication {
+        setup(MockEngine { error("no inference expected") }) {
+            copy(allowedModels = listOf("text-embedding-3-small"), clients = listOf(ClientConfig("project", KEY, allowPaid = false)))
+        }
+        assertEquals(503, client.get("/health").status.value)
+    }
+
+    @Test
+    fun `a failed catalog can degrade a list but cannot establish a missing model`() = testApplication {
+        setup(MockEngine { respond("", HttpStatusCode.ServiceUnavailable) })
+        val list = client.get("/v1/models") { header("Authorization", "Bearer $KEY") }
+        assertContains(list.bodyAsText(), "openai-codex")
+        val model = client.get("/v1/models/gpt-4o") { header("Authorization", "Bearer $KEY") }
+        assertEquals(502, model.status.value)
+    }
+
+    @Test
+    fun `pinning only the original model allows Platform without authorizing the Codex upgrade`() = testApplication {
+        val engine = MockEngine {
+            assertEquals("api.openai.com", it.url.host)
+            if (it.url.encodedPath == "/v1/models") respond("""{"data":[{"id":"gpt-5.4"},{"id":"gpt-6-sol"}]}""")
+            else {
+                assertContains(it.body.toByteArray().decodeToString(), "gpt-5.4")
+                respond(RESULT)
+            }
+        }
+        setup(engine) { copy(allowedModels = listOf("gpt-5.4")) }
+        val list = client.get("/v1/models") { header("Authorization", "Bearer $KEY") }.bodyAsText()
+        assertContains(list, "gpt-5.4")
+        assertFalse("gpt-6-sol" in list)
+        val model = client.get("/v1/models/gpt-5.4") { header("Authorization", "Bearer $KEY") }
+        assertEquals(200, model.status.value)
+        for (path in listOf("responses", "responses/input_tokens")) {
+            assertEquals(RESULT, send(path, TEXT.replace("gpt-6.2-sol", "gpt-5.4")).bodyAsText())
+        }
+        assertEquals(400, send(body = TEXT.replace("gpt-6.2-sol", "gpt-6-sol")).status.value)
+        assertEquals(4, engine.requestHistory.size)
     }
 
     @Test

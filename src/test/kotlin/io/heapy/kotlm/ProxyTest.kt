@@ -410,6 +410,7 @@ class ProxyTest {
         assertEquals(HttpStatusCode.OK, ask().status)
         assertEquals(2, responsesCalls)
         assertEquals(1, refreshCalls)
+        assertEquals(2.0, appModule.registry.get("kotlm.provider.requests").tag("provider", "codex").counter().count())
     }
 
     @Test

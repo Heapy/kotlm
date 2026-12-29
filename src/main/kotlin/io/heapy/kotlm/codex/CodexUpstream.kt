@@ -25,17 +25,19 @@ class CodexUpstream(
     suspend fun <T> execute(
         request: CodexRequest,
         requestId: String,
+        onAttempt: () -> Unit,
         consumer: suspend (HttpResponse) -> T,
     ): T = try {
-        attempt(request, requestId, forceRefresh = false, consumer)
+        attempt(request, requestId, forceRefresh = false, onAttempt, consumer)
     } catch (_: UnauthorizedUpstream) {
-        attempt(request, requestId, forceRefresh = true, consumer)
+        attempt(request, requestId, forceRefresh = true, onAttempt, consumer)
     }
 
     private suspend fun <T> attempt(
         request: CodexRequest,
         requestId: String,
         forceRefresh: Boolean,
+        onAttempt: () -> Unit,
         consumer: suspend (HttpResponse) -> T,
     ): T {
         val credentials = tokenManager.credentials(forceRefresh = forceRefresh)
@@ -46,6 +48,7 @@ class CodexUpstream(
             is CodexRequest.Transcribe -> "${base.removeSuffix("/codex")}/transcribe"
         }
 
+        onAttempt()
         return httpClient.preparePost(url) {
             headers {
                 append("Authorization", "Bearer ${credentials.accessToken}")

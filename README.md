@@ -74,9 +74,9 @@ Codex requires list input and SSE, so kotlm wraps string input and adapts the re
 
 ### Models
 
-With `KOTLM_ALLOWED_MODELS` unset, kotlm tries the [bundled Codex catalog](src/main/kotlin/io/heapy/kotlm/Config.kt) for text and sends other model names to Platform when allowed. To limit both providers, specify a comma-separated allowlist including any embedding, audio or image models you need. A pinned list requires an explicit model even on routes with upstream defaults.
+For text, kotlm tries the [bundled Codex catalog](src/main/kotlin/io/heapy/kotlm/Config.kt) first and sends other model names to Platform when allowed. `KOTLM_ALLOWED_MODELS` filters both providers. Adding a name outside the catalog makes it eligible only for paid requests. Include any embedding, audio or image models you need. A pinned list requires an explicit model even on routes with upstream defaults.
 
-For Responses and Chat, kotlm applies these [Codex migrations](https://learn.chatgpt.com/docs/models) before checking the allowlist. Platform uses the requested model unless the allowlist permits only the upgraded target.
+For Responses and Chat, kotlm applies these [Codex migrations](https://learn.chatgpt.com/docs/models) only when the upgrade target is allowed. Platform keeps the requested model unless the allowlist permits only the upgraded target. Pinning only the original name makes it Platform-only.
 
 | Requested model | Codex model |
 | --- | --- |
@@ -87,9 +87,9 @@ For Responses and Chat, kotlm applies these [Codex migrations](https://learn.cha
 
 ### Streaming
 
-Set `stream: true` to receive SSE as generation proceeds. Chat streams end with `[DONE]`. Set `stream_options.include_usage` to receive the final usage chunk. kotlm requests usage internally even when hiding it from the caller.
+Set `stream: true` to receive SSE as generation proceeds. Chat forwards text and function argument deltas. Successful Chat and Completions streams end with `[DONE]`. Set `stream_options.include_usage` to receive the final usage chunk. kotlm requests usage internally even when hiding it from the caller.
 
-On `/v1/responses`, check the terminal event even after HTTP 200. If the upstream stream breaks after output starts, kotlm sends an `error` event with code `stream_failed`. It forwards provider errors and `response.failed` events once and never retries a partial answer.
+On `/v1/responses`, check the terminal event even after HTTP 200. kotlm records usage at `response.completed`, `response.incomplete` or `response.failed` without waiting for the connection to close. Transcription, speech and image streams finish on the provider's final events. When an SSE stream breaks before its terminal event, kotlm sends an in-band error with code `stream_failed`. It never retries a partial answer. Binary speech is relayed as audio bytes arrive.
 
 ## Project keys, limits, and budgets
 
@@ -140,7 +140,7 @@ Other counters include `kotlm_requests_total{client,endpoint,outcome}`, `kotlm_t
 ./kotlin run
 ```
 
-Tests do not access the network. The provider is replaced with a `MockEngine`, covering stream assembly, token rotation, limits, and the complete request path.
+Tests use `MockEngine` for provider requests and a loopback HTTP server to exercise CIO request deadlines. They require no external credentials.
 
 ## License
 

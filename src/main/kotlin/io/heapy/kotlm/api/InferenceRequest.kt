@@ -7,6 +7,7 @@ import io.heapy.kotlm.KotlmConfig
 import io.heapy.kotlm.array
 import io.heapy.kotlm.boolean
 import io.heapy.kotlm.codex.CodexRequest
+import io.heapy.kotlm.int
 import io.heapy.kotlm.obj
 import io.heapy.kotlm.string
 import io.heapy.kotlm.with
@@ -27,10 +28,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.put
 
 // A project key grants inference only. Never pass arbitrary paths through to the shared Platform project.
@@ -58,10 +61,11 @@ internal data class InferenceRequest(
     val bytes: ByteArray,
     private val body: JsonObject?,
     val codex: CodexRequest?,
+    val imageCount: Int = body?.int("n") ?: 1,
 ) {
     val stream = body?.boolean("stream") == true
     val hideUsage = stream && endpoint in listOf(Endpoint.CHAT, Endpoint.COMPLETIONS) &&
-        body?.obj("stream_options")?.boolean("include_usage") != true
+        body?.includeUsage() != true
 
     fun platformBytes(): ByteArray {
         var payload = body ?: return bytes
@@ -76,6 +80,17 @@ internal data class InferenceRequest(
     }
 }
 
+private fun JsonObject.includeUsage(): Boolean {
+    val options = this["stream_options"]
+    if (options == null || options is JsonNull) return false
+    if (options !is JsonObject) throw RequestException("stream_options must be an object")
+    return when (options["include_usage"]) {
+        null, JsonNull, JsonPrimitive(false) -> false
+        JsonPrimitive(true) -> true
+        else -> throw RequestException("stream_options.include_usage must be a boolean")
+    }
+}
+
 internal suspend fun ApplicationCall.inferenceRequest(
     config: KotlmConfig,
     client: ClientConfig,
@@ -87,7 +102,8 @@ internal suspend fun ApplicationCall.inferenceRequest(
     if (endpoint.multipart && type.match(ContentType.MultiPart.FormData)) {
         val form = parseForm(bytes, type)
         checkModel(config, form.fields["model"])
-        return InferenceRequest(endpoint, type, bytes, null, form.codexRequest(endpoint))
+        return InferenceRequest(endpoint, type, bytes, null, form.codexRequest(endpoint),
+            imageCount = form.fields["n"]?.toIntOrNull() ?: 1)
     }
     val body = parseJsonObject(bytes)
     val text = endpoint == Endpoint.CHAT || endpoint == Endpoint.RESPONSES
@@ -97,7 +113,9 @@ internal suspend fun ApplicationCall.inferenceRequest(
     }
     if (text && model.isNullOrBlank()) throw RequestException("model is required")
     val target = if (text && model != null) codexModel(model) else model
-    checkModel(config, target)
+    // Codex can use only an allowed upgrade target. Platform can also serve the original pinned ID.
+    val platformModel = if (config.allowedModels == null || model in config.allowedModels) model else target
+    checkModel(config, platformModel)
     val codex = when {
         text && target !in config.codexModels && !paid -> throw RequestException(
             "Model $model is not available through Codex", "model_not_allowed",
@@ -112,10 +130,7 @@ internal suspend fun ApplicationCall.inferenceRequest(
         endpoint == Endpoint.GENERATIONS || endpoint == Endpoint.EDITS -> imageRequest(endpoint, body)
         else -> null
     }
-    // A pinned allowlist must also apply to the model that will actually be billed.
-    val platformBody = if (config.allowedModels != null && target != model && model !in config.allowedModels) {
-        body.with("model" to JsonPrimitive(target))
-    } else body
+    val platformBody = if (platformModel == model) body else body.with("model" to JsonPrimitive(platformModel))
     return InferenceRequest(endpoint, ContentType.Application.Json, bytes, platformBody, codex)
 }
 
@@ -126,9 +141,22 @@ private fun checkModel(config: KotlmConfig, model: String?) {
 }
 
 private val chatFields = setOf(
-    "model", "messages", "stream", "stream_options", "reasoning_effort", "response_format", "store",
+    "model", "messages", "n", "stream", "stream_options", "reasoning_effort", "response_format", "store",
     "max_tokens", "max_completion_tokens", "tools", "tool_choice", "functions", "function_call", "parallel_tool_calls",
 )
+
+private fun isChatDefault(key: String, value: JsonElement): Boolean {
+    if (value is JsonNull) return true
+    if (key == "modalities") return value is JsonArray && value.singleOrNull() == JsonPrimitive("text")
+    if (key == "service_tier") return value == JsonPrimitive("auto")
+    if (value !is JsonPrimitive || value.isString) return false
+    return when (key) {
+        "temperature", "top_p" -> value.doubleOrNull == 1.0
+        "presence_penalty", "frequency_penalty" -> value.doubleOrNull == 0.0
+        "logprobs" -> value == JsonPrimitive(false)
+        else -> false
+    }
+}
 
 private fun codexTextRequest(
     endpoint: Endpoint,
@@ -139,11 +167,11 @@ private fun codexTextRequest(
 ): CodexRequest.Responses? {
     val payload = if (endpoint == Endpoint.CHAT) {
         if (body.array("messages").isNullOrEmpty()) throw RequestException("messages are required")
-        val extraFields = body.any { (key, value) -> key !in chatFields && value !is JsonNull }
+        val extraFields = body.any { (key, value) -> key !in chatFields && !isChatDefault(key, value) }
         if (paid && (extraFields || body.obj("response_format")?.string("type") == "json_object")) return null
         chatToResponsesPayload(body)
     } else {
-        if (paid && body["prompt"] != null) return null
+        if (paid && body["prompt"] != null && body["prompt"] !is JsonNull) return null
         body
     }
     val normalized = normalizeResponsesPayload(payload, config.codexModels)
@@ -166,11 +194,30 @@ private fun imageRequest(endpoint: Endpoint, body: JsonObject): CodexRequest.Ima
 
 private data class Upload(val name: String, val type: String?, val bytes: ByteArray)
 
+private fun PartData.FileItem.mediaType(): String? {
+    val type = contentType?.withoutParameters()?.toString()?.lowercase()
+    val format = if (type == null || type == "application/octet-stream") {
+        originalFileName?.substringAfterLast('.', "")?.lowercase()
+    } else type
+    return when (format) {
+        "audio/mp3", "mp3" -> "audio/mpeg"
+        "audio/m4a", "audio/x-m4a", "audio/mp4a-latm", "video/mp4", "m4a", "mp4" -> "audio/mp4"
+        "audio/x-wav", "audio/wave", "audio/vnd.wave", "wav" -> "audio/wav"
+        "video/webm", "webm" -> "audio/webm"
+        "ogg" -> "audio/ogg"
+        "application/ogg" -> if (originalFileName?.endsWith(".ogg", ignoreCase = true) == true) "audio/ogg" else type
+        "image/jpg", "jpg", "jpeg" -> "image/jpeg"
+        "png", "webp" -> "image/$format"
+        else -> type
+    }
+}
+
 private class Form {
     val fields = mutableMapOf<String, String>()
     val uploads = mutableListOf<Upload>()
 
     fun codexRequest(endpoint: Endpoint): CodexRequest? {
+        if (fields["stream"] == "false") fields.remove("stream")
         if (endpoint == Endpoint.TRANSCRIPTIONS && fields.keys.all { it == "model" || it == "response_format" } &&
             (fields["response_format"] ?: "json") == "json" && fields["model"] == DICTATION_MODEL
         ) {
@@ -215,12 +262,13 @@ private suspend fun parseForm(bytes: ByteArray, type: ContentType): Form = try {
             try {
                 val name = part.name ?: throw RequestException("Missing multipart field name")
                 when (part) {
-                    is PartData.FormItem -> if (form.fields.put(name, part.value) != null) {
+                    // Array options are Platform-only. The original bytes retain all their values.
+                    is PartData.FormItem -> if (form.fields.put(name, part.value) != null && !name.endsWith("[]")) {
                         throw RequestException("Duplicate multipart field")
                     }
                     is PartData.FileItem -> {
                         if (name == "model") throw RequestException("Expected a text model field")
-                        form.uploads += Upload(name, part.contentType?.withoutParameters()?.toString(), part.provider().readBuffer().readByteArray())
+                        form.uploads += Upload(name, part.mediaType(), part.provider().readBuffer().readByteArray())
                     }
                     else -> throw RequestException("Unsupported multipart field")
                 }
@@ -231,6 +279,8 @@ private suspend fun parseForm(bytes: ByteArray, type: ContentType): Form = try {
         form
     }
 } catch (error: CancellationException) {
+    throw error
+} catch (error: RequestException) {
     throw error
 } catch (_: Exception) {
     throw RequestException("Invalid multipart request")

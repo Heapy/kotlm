@@ -19,11 +19,11 @@ class SseCollector(
     private val dataParts = mutableListOf<String>()
     private val output = mutableListOf<JsonObject>()
     private var response: JsonObject? = null
-    var finished: Boolean = false
-        private set
+    val finished: Boolean get() = response != null
 
     /** Returns true while the caller should continue reading the stream. */
     fun feed(rawLine: String): Boolean {
+        if (finished) return false
         val line = rawLine.trimEnd('\r', '\n')
         if (line.isNotEmpty()) {
             if (line.startsWith("data:")) dataParts += line.removePrefix("data:").trimStart()
@@ -33,11 +33,7 @@ class SseCollector(
 
         val value = dataParts.joinToString("\n")
         dataParts.clear()
-        if (value == "[DONE]") {
-            requireResponse()
-            finished = true
-            return false
-        }
+        if (value == "[DONE]") throw UpstreamProtocolException("Stream ended without a final response")
 
         val event = runCatching { json.parseToJsonElement(value) as JsonObject }
             .getOrElse { throw UpstreamProtocolException("Upstream sent an event that is not JSON") }
@@ -47,16 +43,13 @@ class SseCollector(
             "error" -> throw UpstreamProtocolException(event.string("message") ?: "Upstream stream failed")
             "response.output_item.done" -> if (collectOutput) event.obj("item")?.let { output += it }
             "response.completed", "response.incomplete", "response.failed" ->
-                event.obj("response")?.let { response = it }
+                response = event.obj("response") ?: throw UpstreamProtocolException("Missing terminal response")
         }
-        return true
+        return !finished
     }
 
-    private fun requireResponse() =
-        response ?: throw UpstreamProtocolException("Stream ended without a final response")
-
     fun result(): JsonObject {
-        val completed = requireResponse()
+        val completed = response ?: throw UpstreamProtocolException("Stream ended without a final response")
         val existing = completed["output"] as? JsonArray
         return if ((existing == null || existing.isEmpty()) && output.isNotEmpty()) {
             JsonObject(completed.toMutableMap().apply { put("output", JsonArray(output)) })

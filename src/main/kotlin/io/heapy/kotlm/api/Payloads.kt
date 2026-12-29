@@ -10,6 +10,7 @@ import io.heapy.kotlm.string
 import io.heapy.kotlm.with
 import io.heapy.kotlm.without
 import io.ktor.http.HttpStatusCode
+import java.util.UUID
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -103,7 +104,7 @@ fun normalizeResponsesPayload(
     return payload
         // max_output_tokens is valid in the OpenAI contract, but the Codex subscription
         // responds with "Unsupported parameter", so it is not sent upstream.
-        .without("stream", "max_output_tokens")
+        .without("stream", "max_output_tokens", "prompt", "conversation", "previous_response_id")
         .with(
             "model" to JsonPrimitive(model),
             "input" to normalizeInput(input),
@@ -141,33 +142,25 @@ private fun normalizeInput(input: JsonElement): JsonElement = when (input) {
 fun chatToResponsesPayload(body: JsonObject): JsonObject {
     val model = body.string("model") ?: throw RequestException("model is required")
     val messages = body.array("messages") ?: throw RequestException("messages are required")
+    if (body["n"] != null && body["n"] !is JsonNull && body["n"] != JsonPrimitive(1)) unsupported("n")
     val instructions = mutableListOf<String>()
     val input = mutableListOf<JsonObject>()
     messages.forEach { element ->
         val message = element as? JsonObject ?: throw RequestException("Every message must be a JSON object")
         val role = message.string("role") ?: throw RequestException("Every message must have a role")
+        val calls = message.chatToolCalls(role)
         if (message["function_call"] != null && message["function_call"] !is JsonNull) unsupported("function_call")
+        if (role == "assistant" && (message.string("refusal") != null || message.obj("audio") != null)) unsupported("messages")
         when (role) {
             "system", "developer" -> instructions += chatTextContent(message)
             "user", "assistant" -> {
-                val calls = message.array("tool_calls").orEmpty()
-                if (calls.isNotEmpty() && role != "assistant") throw RequestException("Expected assistant tool calls")
                 if (calls.isEmpty() || (message["content"] != null && message["content"] !is JsonNull)) {
                     input += buildJsonObject {
                         put("role", role)
                         put("content", chatContent(message))
                     }
                 }
-                for (call in calls) {
-                    if (call !is JsonObject || call.string("type") != "function") unsupported("tool_calls")
-                    val function = call.obj("function") ?: throw RequestException("Missing tool function")
-                    input += buildJsonObject {
-                        put("type", "function_call")
-                        put("call_id", call.string("id") ?: throw RequestException("Missing tool call id"))
-                        put("name", function.string("name") ?: throw RequestException("Missing function name"))
-                        put("arguments", function.string("arguments") ?: throw RequestException("Missing function arguments"))
-                    }
-                }
+                if (calls.isNotEmpty()) input += calls
             }
             "tool" -> input += buildJsonObject {
                 put("type", "function_call_output")
@@ -178,7 +171,8 @@ fun chatToResponsesPayload(body: JsonObject): JsonObject {
             else -> throw RequestException("Unsupported message role: $role")
         }
     }
-    if (input.isEmpty()) throw RequestException("messages must contain at least one user or assistant message")
+    if (messages.isEmpty()) throw RequestException("messages are required")
+    if (input.isEmpty()) unsupported("messages")
 
     return buildJsonObject {
         put("model", model)
@@ -212,19 +206,44 @@ fun chatToResponsesPayload(body: JsonObject): JsonObject {
 private fun unsupported(field: String): Nothing =
     throw RequestException("Unsupported Codex field: $field", "unsupported_parameter")
 
+private fun JsonObject.optionalArray(key: String) = when (val value = this[key]) {
+    null, JsonNull -> null
+    is JsonArray -> value
+    else -> throw RequestException("$key must be an array")
+}
+
+private fun JsonObject.chatToolCalls(role: String): List<JsonObject> =
+    optionalArray("tool_calls")?.map { call ->
+        if (role != "assistant") throw RequestException("Expected assistant tool calls")
+        if (call !is JsonObject) throw RequestException("Every tool call must be a JSON object")
+        val type = call.string("type") ?: throw RequestException("Missing tool call type")
+        if (type != "function") unsupported("tool_calls")
+        val function = call.obj("function") ?: throw RequestException("Missing tool function")
+        buildJsonObject {
+            put("type", "function_call")
+            put("call_id", call.string("id") ?: throw RequestException("Missing tool call id"))
+            put("name", function.string("name") ?: throw RequestException("Missing function name"))
+            put("arguments", function.string("arguments") ?: throw RequestException("Missing function arguments"))
+        }
+    }.orEmpty()
+
 private fun JsonObjectBuilder.putChatTools(body: JsonObject) {
-    if (!body.array("functions").isNullOrEmpty() || body["function_call"]?.let { it !is JsonNull } == true) {
+    val functions = body.optionalArray("functions")
+    val tools = body.optionalArray("tools")
+    if (body.string("function_call") != "none" &&
+        (!functions.isNullOrEmpty() || body["function_call"]?.let { it !is JsonNull } == true)
+    ) {
         unsupported("functions")
     }
     if (body.string("tool_choice") == "none") return
-    val tools = body.array("tools")
-    if (tools == null && body["tools"] != null && body["tools"] !is JsonNull) throw RequestException("tools must be an array")
     if (!tools.isNullOrEmpty()) {
         put("tools", JsonArray(tools.map { tool ->
             if (tool !is JsonObject || tool.string("type") != "function") unsupported("tools")
             val function = tool.obj("function") ?: throw RequestException("Missing tool function")
             if (function.string("name") == null) throw RequestException("Missing tool name")
-            function.with("type" to JsonPrimitive("function"))
+            // Chat defaults to non-strict tools. Responses can infer strictness when this is omitted.
+            val strict = function["strict"]?.takeUnless { it is JsonNull } ?: JsonPrimitive(false)
+            function.with("type" to JsonPrimitive("function"), "strict" to strict)
         }))
     }
     when (val choice = body["tool_choice"]) {
@@ -301,19 +320,23 @@ private fun chatUsage(response: JsonObject): JsonObject? {
     }
 }
 
+private fun chatCall(index: Int?, arguments: String, item: JsonObject? = null): JsonObject = buildJsonObject {
+    if (index != null) put("index", index)
+    if (item != null) {
+        put("id", item.string("call_id") ?: throw UpstreamProtocolException("Missing function call id"))
+        put("type", "function")
+    }
+    put("function", buildJsonObject {
+        if (item != null) put("name", item.string("name") ?: throw UpstreamProtocolException("Missing function name"))
+        put("arguments", arguments)
+    })
+}
+
 private fun chatCalls(response: JsonObject, streaming: Boolean): JsonArray = JsonArray(
     response.array("output").orEmpty().filterIsInstance<JsonObject>()
         .filter { it.string("type") == "function_call" }
         .mapIndexed { index, call ->
-            buildJsonObject {
-                if (streaming) put("index", index)
-                put("id", call.string("call_id") ?: throw UpstreamProtocolException("Missing function call id"))
-                put("type", "function")
-                put("function", buildJsonObject {
-                    put("name", call.string("name") ?: throw UpstreamProtocolException("Missing function name"))
-                    put("arguments", call.string("arguments") ?: "{}")
-                })
-            }
+            chatCall(if (streaming) index else null, call.string("arguments") ?: "{}", call)
         },
 )
 
@@ -331,11 +354,13 @@ private fun requireChatResponseSucceeded(response: JsonObject) {
     }
 }
 
+private fun newChatId(): String = "chatcmpl-${UUID.randomUUID()}"
+
 fun responsesToChatCompletion(response: JsonObject, requestedModel: String, text: String, created: Long): JsonObject {
     requireChatResponseSucceeded(response)
     val calls = chatCalls(response, streaming = false)
     return buildJsonObject {
-        put("id", response.string("id") ?: "chatcmpl_kotlm")
+        put("id", response.string("id") ?: newChatId())
         put("object", "chat.completion")
         put("created", created)
         put("model", response.string("model") ?: requestedModel)
@@ -368,10 +393,13 @@ internal class ChatStream(
     private val created: Long,
     private val includeUsage: Boolean,
 ) {
-    private var id = "chatcmpl_kotlm"
+    private var id = newChatId()
     private var model = requestedModel
     private var sentText = false
     private var started = false
+    // Responses indexes also count reasoning and messages. Chat indexes count only function calls.
+    private class PartialCall(val index: Int, val id: String, val arguments: StringBuilder)
+    private val partialCalls = mutableMapOf<String, PartialCall>()
 
     private fun chunk(delta: JsonObject, reason: String? = null): String {
         val chunk = buildJsonObject {
@@ -397,6 +425,9 @@ internal class ChatStream(
         return chunk(buildJsonObject { put("role", "assistant") })
     }
 
+    private fun toolChunk(call: JsonObject): String =
+        chunk(buildJsonObject { put("tool_calls", buildJsonArray { add(call) }) })
+
     fun accept(event: JsonObject): String {
         if (!started) {
             event.obj("response")?.let {
@@ -407,6 +438,22 @@ internal class ChatStream(
         val field = when (event.string("type")) {
             "response.output_text.delta" -> "content"
             "response.refusal.delta" -> "refusal"
+            "response.output_item.added" -> {
+                val item = event.obj("item")?.takeIf { it.string("type") == "function_call" } ?: return ""
+                val itemId = item.string("id") ?: return ""
+                val callId = item.string("call_id") ?: return ""
+                if (itemId in partialCalls || item.string("name") == null) return ""
+                val arguments = item.string("arguments").orEmpty()
+                val index = partialCalls.size
+                partialCalls[itemId] = PartialCall(index, callId, StringBuilder(arguments))
+                return start() + toolChunk(chatCall(index, arguments, item))
+            }
+            "response.function_call_arguments.delta" -> {
+                val call = partialCalls[event.string("item_id")] ?: return ""
+                val delta = event.string("delta") ?: return ""
+                call.arguments.append(delta)
+                return toolChunk(chatCall(call.index, delta))
+            }
             else -> return ""
         }
         val value = event.string("delta") ?: return ""
@@ -426,7 +473,18 @@ internal class ChatStream(
             if (text.isNotEmpty()) append(chunk(buildJsonObject { put("content", text) }))
         }
         val calls = chatCalls(response, streaming = true)
-        if (calls.isNotEmpty()) append(chunk(buildJsonObject { put("tool_calls", calls) }))
+        for (sent in partialCalls.values) {
+            val call = calls.getOrNull(sent.index) as? JsonObject
+            val arguments = call?.obj("function")?.string("arguments")
+            if (call?.string("id") != sent.id || arguments == null || !arguments.startsWith(sent.arguments)) {
+                throw UpstreamProtocolException("Inconsistent streamed function call")
+            }
+            val suffix = arguments.drop(sent.arguments.length)
+            if (suffix.isNotEmpty()) append(toolChunk(chatCall(sent.index, suffix)))
+        }
+        if (calls.size > partialCalls.size) {
+            append(chunk(buildJsonObject { put("tool_calls", JsonArray(calls.drop(partialCalls.size))) }))
+        }
         append(chunk(buildJsonObject {}, chatFinishReason(response, calls)))
         if (includeUsage) {
             chatUsage(response)?.let { usage ->

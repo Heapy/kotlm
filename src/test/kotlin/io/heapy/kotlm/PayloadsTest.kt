@@ -9,6 +9,7 @@ import io.heapy.kotlm.codex.UpstreamProtocolException
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -194,7 +195,9 @@ class PayloadsTest {
                 {"role":"tool","tool_call_id":"id1","content":"found"}
             ],"tools":$tools,"tool_choice":{"type":"function","function":{"name":"lookup"}}}""",
         ))
-        assertEquals("lookup", (result.array("tools")!!.single() as JsonObject).string("name"))
+        val function = result.array("tools")!!.single() as JsonObject
+        assertEquals("lookup", function.string("name"))
+        assertEquals(false, function.boolean("strict"))
         assertEquals("lookup", result.obj("tool_choice")?.string("name"))
         val input = result.array("input").orEmpty().filterIsInstance<JsonObject>()
         assertEquals("function_call", input[1].string("type"))
@@ -205,6 +208,18 @@ class PayloadsTest {
             """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],"tools":$tools,"tool_choice":"none"}""",
         ))
         assertEquals(null, disabled["tools"])
+    }
+
+    @Test
+    fun `Chat tool strictness preserves explicit values and defaults null to false`() {
+        val result = chatToResponsesPayload(payload(
+            """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"Hi"}],"tools":[
+                {"type":"function","function":{"name":"first","strict":true}},
+                {"type":"function","function":{"name":"second","strict":false}},
+                {"type":"function","function":{"name":"third","strict":null}}
+            ]}""",
+        ))
+        assertEquals(listOf(true, false, false), result.array("tools")!!.map { (it as JsonObject).boolean("strict") })
     }
 
     @Test
@@ -225,6 +240,36 @@ class PayloadsTest {
         val delta = chunks[1].obj("delta")!!.array("tool_calls")!!.single() as JsonObject
         assertEquals(0, delta.int("index"))
         assertEquals(tool, delta.without("index"))
+    }
+
+    @Test
+    fun `interleaved function deltas stream before completion without repeating final arguments`() {
+        val encoder = ChatStream("model", 1, false)
+        fun added(id: String) = encoder.accept(payload(
+            """{"type":"response.output_item.added","item":{"type":"function_call","id":"$id","call_id":"c$id","name":"read","arguments":""}}""",
+        ))
+        fun delta(id: String, text: String) = encoder.accept(payload(
+            """{"type":"response.function_call_arguments.delta","item_id":"$id","delta":"$text"}""",
+        ))
+        val first = added("a") + added("b") + delta("b", "{") + delta("a", "{}")
+        assertContains(first, """"index":1,"function":{"arguments":"{"}""")
+        val end = encoder.finish(payload(
+            """{"status":"completed","output":[
+                {"type":"reasoning"},
+                {"type":"function_call","call_id":"ca","name":"read","arguments":"{}"},
+                {"type":"function_call","call_id":"cb","name":"read","arguments":"{}"}
+            ]}""",
+        ))
+        val calls = (first + end).lines().filter { it.startsWith("data: {") }.flatMap { line ->
+            val choice = payload(line.removePrefix("data: ")).array("choices")!!.single() as JsonObject
+            choice.obj("delta")!!.array("tool_calls").orEmpty().filterIsInstance<JsonObject>()
+        }
+        assertEquals(listOf("ca", "cb"), calls.mapNotNull { it.string("id") })
+        for (index in 0..1) {
+            val arguments = calls.filter { it.int("index") == index }.joinToString("") { it.obj("function")!!.string("arguments")!! }
+            assertEquals("{}", arguments)
+        }
+        assertContains(end, """"finish_reason":"tool_calls"""")
     }
 
     @Test
@@ -269,6 +314,19 @@ class PayloadsTest {
     @Test
     fun `chat stream reports length for incomplete responses`() {
         assertStreamFinishReason("incomplete", "length")
+    }
+
+    @Test
+    fun `Chat IDs stay stable within each stream and unique across streams before provider metadata`() {
+        val ids = List(2) { index ->
+            val encoder = ChatStream("gpt-6.2-sol", 1, true)
+            val delta = encoder.accept(payload("""{"type":"response.output_text.delta","delta":"Hi"}"""))
+            val end = encoder.finish(payload("""{"id":"resp_$index","status":"completed","usage":{"total_tokens":1}}"""))
+            (delta + end).lineSequence().filter { it.startsWith("data: {") }
+                .map { payload(it.removePrefix("data: ")).string("id") }.distinct().single()
+        }
+        assertTrue(ids.all { !it.isNullOrBlank() })
+        assertEquals(2, ids.distinct().size)
     }
 
     private fun assertStreamFinishReason(status: String, expected: String) {

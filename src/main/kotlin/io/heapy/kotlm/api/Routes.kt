@@ -34,6 +34,7 @@ suspend fun ApplicationCall.respondError(
     code: String,
     message: String,
     retryAfterSeconds: Int? = null,
+    param: String? = null,
 ) {
     retryAfterSeconds?.let { response.headers.append("Retry-After", it.toString()) }
     respondText(
@@ -46,6 +47,7 @@ suspend fun ApplicationCall.respondError(
                         put("message", message)
                         put("type", if (status.value >= 500) "api_error" else "invalid_request_error")
                         put("code", code)
+                        param?.let { put("param", it) }
                     },
                 )
             },
@@ -164,7 +166,9 @@ fun Application.configureRouting(module: ApplicationModule) = routing {
         val usage = module.usage.status()
         val platform = module.config.openAiApiKey != null
         val paidCoverage = platform && module.config.clients.all { it.allowPaid }
-        val healthy = usage.available && if (auth.authenticated) auth.error == null else paidCoverage
+        val subscriptionCoverage = auth.authenticated && module.config.subscriptionModels.isNotEmpty()
+        val healthy = usage.available && (subscriptionCoverage || paidCoverage) &&
+            (!auth.authenticated || auth.error == null)
         call.respondText(
             text = json.encodeToString(
                 JsonObject.serializer(),
