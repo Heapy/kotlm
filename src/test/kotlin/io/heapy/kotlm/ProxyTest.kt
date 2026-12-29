@@ -55,7 +55,7 @@ class ProxyTest {
         directory: Path = tempDirectory(),
         engine: MockEngine = sseEngine(),
         clients: List<ClientConfig> = listOf(ClientConfig(name = "sql-nastya", key = CLIENT_KEY)),
-        maxRequestBytes: Int = 1_048_576,
+        maxRequestBytes: Int = readMaxRequestBytes(null),
     ): ApplicationModule {
         writeAuthFile(directory)
         return ApplicationModule(

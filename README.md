@@ -124,7 +124,7 @@ State writes use an atomic replacement when the filesystem supports it and fall 
 | `KOTLM_STATE_FILE`, `KOTLM_USAGE_FILE` | Derived from `STATE_DIR` | Exact paths when the state directory is unsuitable |
 | `KOTLM_ALLOWED_MODELS` | — | Optional comma-separated allowlist for both providers |
 | `KOTLM_UPSTREAM_TIMEOUT_SECONDS` | `180` | Provider request timeout |
-| `KOTLM_MAX_REQUEST_BYTES` | `1048576` | Maximum JSON or multipart body size in bytes, from 1 KiB through 32 MiB |
+| `KOTLM_MAX_REQUEST_BYTES` | `67108864` (64 MiB) | Maximum JSON or multipart body size in bytes, from 1 KiB through 128 MiB. Each request body is buffered in memory. |
 
 ## Metrics
 

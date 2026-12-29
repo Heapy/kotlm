@@ -89,8 +89,11 @@ internal fun readPlatformKey(
     return key
 }
 
-private fun intEnv(name: String, fallback: Int, minimum: Int, maximum: Int): Int {
-    val raw = env(name) ?: return fallback
+internal fun readMaxRequestBytes(raw: String? = env("KOTLM_MAX_REQUEST_BYTES")): Int =
+    intEnv("KOTLM_MAX_REQUEST_BYTES", 64 * 1024 * 1024, 1024, 128 * 1024 * 1024, raw)
+
+private fun intEnv(name: String, fallback: Int, minimum: Int, maximum: Int, raw: String? = env(name)): Int {
+    if (raw == null) return fallback
     val value = raw.toIntOrNull()
         ?: throw ConfigurationException("$name must be an integer, got \"$raw\"")
     if (value < minimum || value > maximum) {
@@ -158,6 +161,6 @@ fun loadConfig(): KotlmConfig {
         allowedModels = readAllowedModels(),
         openAiApiKey = readPlatformKey(),
         upstreamTimeoutSeconds = intEnv("KOTLM_UPSTREAM_TIMEOUT_SECONDS", 180, 5, 900).toLong(),
-        maxRequestBytes = intEnv("KOTLM_MAX_REQUEST_BYTES", 1_048_576, 1_024, 33_554_432),
+        maxRequestBytes = readMaxRequestBytes(),
     )
 }

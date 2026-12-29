@@ -8,6 +8,15 @@ import kotlin.test.assertFailsWith
 
 class ConfigTest {
     @Test
+    fun `request bodies default to 64 MiB and support limits from 1 KiB through 128 MiB`() {
+        assertEquals(67_108_864, readMaxRequestBytes(null))
+        assertEquals(1024, readMaxRequestBytes("1024"))
+        assertEquals(134_217_728, readMaxRequestBytes("134217728"))
+        assertFailsWith<ConfigurationException> { readMaxRequestBytes("1023") }
+        assertFailsWith<ConfigurationException> { readMaxRequestBytes("134217729") }
+    }
+
+    @Test
     fun `platform billing is optional and a mounted secret wins over an inline key`() {
         val secret = tempDirectory().resolve("openai_api_key")
         assertEquals(null, readPlatformKey(null, null))

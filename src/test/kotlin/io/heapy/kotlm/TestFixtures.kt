@@ -66,7 +66,7 @@ fun testConfig(
     clients: List<ClientConfig> = listOf(ClientConfig(name = "sql-nastya", key = "client-key-0123456789")),
     allowedModels: List<String>? = null,
     adminKey: String? = "admin-key-0123456789",
-    maxRequestBytes: Int = 1_048_576,
+    maxRequestBytes: Int = readMaxRequestBytes(null),
 ): KotlmConfig = KotlmConfig(
     host = "127.0.0.1",
     port = 0,
