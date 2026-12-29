@@ -89,6 +89,8 @@ For Responses and Chat, kotlm applies these [Codex migrations](https://learn.cha
 
 Set `stream: true` to receive SSE as generation proceeds. Chat streams end with `[DONE]`. Set `stream_options.include_usage` to receive the final usage chunk. kotlm requests usage internally even when hiding it from the caller.
 
+On `/v1/responses`, check the terminal event even after HTTP 200. If the upstream stream breaks after output starts, kotlm sends an `error` event with code `stream_failed`. It forwards provider errors and `response.failed` events once and never retries a partial answer.
+
 ## Project keys, limits, and budgets
 
 ```json

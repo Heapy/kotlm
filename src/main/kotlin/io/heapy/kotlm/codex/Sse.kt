@@ -13,6 +13,7 @@ class UpstreamProtocolException(message: String) : RuntimeException(message)
  * Data lines are collected until an empty line and then parsed as one event.
  */
 class SseCollector(
+    private val collectOutput: Boolean = true,
     private val onEvent: (JsonObject) -> Unit = {},
 ) {
     private val dataParts = mutableListOf<String>()
@@ -33,25 +34,29 @@ class SseCollector(
         val value = dataParts.joinToString("\n")
         dataParts.clear()
         if (value == "[DONE]") {
+            requireResponse()
             finished = true
             return false
         }
 
         val event = runCatching { json.parseToJsonElement(value) as JsonObject }
-            .getOrElse { throw UpstreamProtocolException("Codex sent an event that is not JSON") }
+            .getOrElse { throw UpstreamProtocolException("Upstream sent an event that is not JSON") }
         onEvent(event)
 
         when (event.string("type")) {
-            "error" -> throw UpstreamProtocolException(event.string("message") ?: "Codex stream failed")
-            "response.output_item.done" -> event.obj("item")?.let { output += it }
+            "error" -> throw UpstreamProtocolException(event.string("message") ?: "Upstream stream failed")
+            "response.output_item.done" -> if (collectOutput) event.obj("item")?.let { output += it }
             "response.completed", "response.incomplete", "response.failed" ->
                 event.obj("response")?.let { response = it }
         }
         return true
     }
 
+    private fun requireResponse() =
+        response ?: throw UpstreamProtocolException("Stream ended without a final response")
+
     fun result(): JsonObject {
-        val completed = response ?: throw UpstreamProtocolException("Codex stream ended without a final response")
+        val completed = requireResponse()
         val existing = completed["output"] as? JsonArray
         return if ((existing == null || existing.isEmpty()) && output.isNotEmpty()) {
             JsonObject(completed.toMutableMap().apply { put("output", JsonArray(output)) })

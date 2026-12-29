@@ -36,6 +36,8 @@ private const val PLATFORM_KEY = "server-paid-key"
 private const val TEXT = """{"model":"gpt-6.2-sol","input":"Hello"}"""
 private const val CHAT = """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"Hello"}]}"""
 private const val RESULT = """{"id":"paid","usage":{"input_tokens":3,"output_tokens":5}}"""
+private const val STREAM = """{"model":"gpt-6.2-sol","input":"Hello","stream":true}"""
+private const val DELTA = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\",\"sequence_number\":7}\n\n"
 private val sseHeaders = headersOf("Content-Type", "text/event-stream")
 private val multipart = ContentType.parse("multipart/form-data; boundary=TestBoundary")
 
@@ -289,17 +291,98 @@ class ProviderRoutingTest {
         assertContains(send("audio/transcriptions", original, multipart).bodyAsText(), "done")
     }
 
+    private fun assertStreamFailure(app: ApplicationModule, count: Int = 1) {
+        val requests = app.registry.find("kotlm.requests")
+        assertEquals(count.toDouble(), requests.tag("outcome", "upstream_error").counter()?.count())
+        assertEquals(null, app.registry.find("kotlm.requests").tag("outcome", "streamed").counter())
+        assertEquals(count.toDouble(), app.registry.get("kotlm.upstream.errors").tag("code", "stream_failed").counter().count())
+    }
+
+    @Test
+    fun `interrupted Responses stream signals failure after partial output on either provider`() {
+        for (subscription in listOf(true, false)) testApplication {
+            val endings = listOf("", "data: [DONE]\n\n", "data: invalid\n\n", "data: unfinished")
+            val pending = endings.iterator()
+            val engine = MockEngine { respond(DELTA + pending.next(), headers = sseHeaders) }
+            val app = setup(engine, subscription = subscription)
+            for (ending in endings) {
+                val response = send(body = STREAM)
+                assertEquals(200, response.status.value)
+                val text = response.bodyAsText()
+                assertTrue(text.startsWith(DELTA), text)
+                val error = text.removePrefix(DELTA).lines().single { it.startsWith("data: ") }
+                val event = json.parseToJsonElement(error.removePrefix("data: ")) as JsonObject
+                assertEquals("error", event.string("type"))
+                assertEquals("stream_failed", event.string("code"))
+                assertEquals(8, event.int("sequence_number"))
+                assertFalse("[DONE]" in text)
+            }
+            assertStreamFailure(app, endings.size)
+            assertEquals(0L, app.usage.consumed("project"))
+            assertEquals(List(endings.size) { if (subscription) "codex.test" else "api.openai.com" },
+                engine.requestHistory.map { it.url.host })
+        }
+    }
+
+    @Test
+    fun `Responses reports a read failure after the client receives a delta`() = testApplication {
+        val stream = ByteChannel(autoFlush = true)
+        val engine = MockEngine { respond(stream, headers = sseHeaders) }
+        val app = setup(engine)
+        stream.writeStringUtf8(DELTA)
+        withTimeout(5000) {
+            client.preparePost("/v1/responses") {
+                header(HttpHeaders.Authorization, "Bearer $KEY")
+                contentType(ContentType.Application.Json)
+                setBody(STREAM)
+            }.execute {
+                val channel = it.bodyAsChannel()
+                assertEquals(DELTA.trimEnd(), channel.readLine())
+                assertEquals("", channel.readLine())
+                stream.cancel(IOException("connection reset"))
+                assertContains(channel.readLine().orEmpty(), "stream_failed")
+                assertEquals("", channel.readLine())
+                assertEquals(null, channel.readLine())
+            }
+        }
+        assertStreamFailure(app)
+        assertEquals("codex.test", engine.requestHistory.single().url.host)
+    }
+
+    @Test
+    fun `Platform Responses accepts a terminal event without DONE and records usage once`() = testApplication {
+        val body = sseResponse().substringBefore("data: [DONE]")
+        val app = setup(MockEngine { respond(body, headers = sseHeaders) }, subscription = false)
+        assertEquals(body, send(body = STREAM).bodyAsText())
+        assertEquals(18L, app.usage.consumed("project"))
+        assertEquals(1.0, app.registry.get("kotlm.requests").tag("outcome", "streamed").counter().count())
+    }
+
+    @Test
+    fun `Responses forwards provider failures once and records reported usage without replay`() = testApplication {
+        val quota = "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\"}\n\n"
+        val failures = listOf(quota, failedSseResponse()).iterator()
+        val engine = MockEngine { respond(DELTA + failures.next(), headers = sseHeaders) }
+        val app = setup(engine)
+        assertEquals(DELTA + quota, send(body = STREAM).bodyAsText())
+        assertEquals(DELTA + failedSseResponse().substringBefore("data: [DONE]"), send(body = STREAM).bodyAsText())
+        assertEquals(4L, app.usage.consumed("project"))
+        assertStreamFailure(app, 2)
+        assertEquals(listOf("codex.test", "codex.test"), engine.requestHistory.map { it.url.host })
+    }
+
     @Test
     fun `late quota error ends chat stream in band without paying for a second answer`() = testApplication {
         val engine = MockEngine {
             respond("data: {\"type\":\"response.output_text.delta\",\"delta\":\"first\"}\n\n" +
                 "data: {\"type\":\"error\",\"code\":\"usage_limit_reached\"}\n\n", headers = sseHeaders)
         }
-        setup(engine)
+        val app = setup(engine)
         val result = send("chat/completions", CHAT.dropLast(1) + ""","stream":true}""").bodyAsText()
         assertContains(result, "first")
         assertContains(result, "stream_failed")
         assertFalse("[DONE]" in result)
+        assertStreamFailure(app)
         assertEquals("codex.test", engine.requestHistory.single().url.host)
     }
 

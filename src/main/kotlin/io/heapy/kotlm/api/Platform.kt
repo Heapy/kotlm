@@ -94,6 +94,10 @@ internal suspend fun ApplicationCall.relayNative(
     }
 
     if (type.match(ContentType.Text.EventStream)) {
+        if (input.endpoint == Endpoint.RESPONSES && input.stream) {
+            relayResponses(module, client, input, upstream)
+            return
+        }
         val channel = upstream.bodyAsChannel()
         respondBytesWriter(type, status) {
             var usage: JsonObject? = null
