@@ -11,7 +11,7 @@ dependencies:
   - $libs.ktor.serialization.kotlinx.json
   - $libs.ktor.client.cio
   - $libs.ktor.client.contentNegotiation
-  - $libs.kotlinx.serialization.json
+  - $kotlin.serialization.json
   - $libs.kotlinx.coroutines.core
   - $libs.micrometer.registry.prometheus
   - $libs.logback.classic
@@ -23,10 +23,10 @@ test-dependencies:
 
 settings:
   kotlin:
-    version: 2.4.20
+    version: 2.5.0
     serialization:
       enabled: true
-      version: 1.11.0
+      version: 1.13.0
   jvm:
     mainClass: io.heapy.kotlm.Application
     jdk:

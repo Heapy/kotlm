@@ -17,11 +17,11 @@ class PayloadsTest {
     private fun payload(body: String): JsonObject = json.parseToJsonElement(body) as JsonObject
 
     private fun normalize(body: String) =
-        normalizeResponsesPayload(payload(body), listOf("gpt-5.6-sol"))
+        normalizeResponsesPayload(payload(body), listOf("gpt-6.2-sol"))
 
     @Test
     fun `forces store false and removes output ceiling`() {
-        val result = normalize("""{"model":"gpt-5.6-sol","input":"hello","store":true,"max_output_tokens":100000}""")
+        val result = normalize("""{"model":"gpt-6.2-sol","input":"hello","store":true,"max_output_tokens":100000}""")
 
         assertEquals(false, result.boolean("store"))
         // The Codex subscription responds to max_output_tokens with "Unsupported parameter".
@@ -31,7 +31,7 @@ class PayloadsTest {
 
     @Test
     fun `converts input string to list accepted by Codex`() {
-        val result = normalize("""{"model":"gpt-5.6-sol","input":"hello"}""")
+        val result = normalize("""{"model":"gpt-6.2-sol","input":"hello"}""")
 
         val input = result.array("input").orEmpty().filterIsInstance<JsonObject>()
         assertEquals(1, input.size)
@@ -41,7 +41,7 @@ class PayloadsTest {
 
     @Test
     fun `leaves existing input list unchanged`() {
-        val result = normalize("""{"model":"gpt-5.6-sol","input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}""")
+        val result = normalize("""{"model":"gpt-6.2-sol","input":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}""")
 
         val content = result.array("input").orEmpty().filterIsInstance<JsonObject>().single().array("content")
         assertEquals("input_text", content.orEmpty().filterIsInstance<JsonObject>().single().string("type"))
@@ -49,7 +49,7 @@ class PayloadsTest {
 
     @Test
     fun `still rejects a meaningless output ceiling`() {
-        assertFailsWith<RequestException> { normalize("""{"model":"gpt-5.6-sol","input":"x","max_output_tokens":0}""") }
+        assertFailsWith<RequestException> { normalize("""{"model":"gpt-6.2-sol","input":"x","max_output_tokens":0}""") }
     }
 
     @Test
@@ -63,12 +63,14 @@ class PayloadsTest {
     @Test
     fun `upgrades known older models to their current tiers`() {
         val upgrades = mapOf(
-            "gpt-5.2" to "gpt-6.1-sol",
-            "gpt-5.3-codex" to "gpt-6.1-sol",
+            "gpt-5.2" to "gpt-6.2-sol",
+            "gpt-5.3-codex" to "gpt-6.2-sol",
             "gpt-5.3-codex-spark" to "gpt-6-luna",
             "gpt-5.4" to "gpt-6-sol",
             "gpt-5.4-mini" to "gpt-6-luna",
-            "gpt-5.5" to "gpt-6.1-sol",
+            "gpt-5.5" to "gpt-6.2-sol",
+            "gpt-5.6-sol" to "gpt-6.2-sol",
+            "gpt-5.6-terra" to "gpt-6.1-terra",
         )
         for ((requested, target) in upgrades) {
             val body = payload(
@@ -87,10 +89,7 @@ class PayloadsTest {
 
     @Test
     fun `passes current models through unchanged`() {
-        for (model in listOf(
-            "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
-            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-        )) {
+        for (model in DEFAULT_ALLOWED_MODELS) {
             val result = normalizeResponsesPayload(payload("""{"model":"$model","input":"hello"}"""), DEFAULT_ALLOWED_MODELS)
 
             assertEquals(model, result.string("model"))
@@ -99,7 +98,7 @@ class PayloadsTest {
 
     @Test
     fun `requires the upgrade target to be allowed even when the old model is allowed`() {
-        for (allowed in listOf(listOf("gpt-5.4"), listOf("gpt-5.6-terra"), listOf("gpt-6-astra"))) {
+        for (allowed in listOf(listOf("gpt-5.4"), listOf("gpt-6.1-terra"), listOf("gpt-6-astra"))) {
             val error = assertFailsWith<RequestException> {
                 normalizeResponsesPayload(payload("""{"model":"gpt-5.4","input":"hello"}"""), allowed)
             }
@@ -122,20 +121,20 @@ class PayloadsTest {
     @Test
     fun `rejects provider tools and non-text input`() {
         assertFailsWith<RequestException> {
-            normalize("""{"model":"gpt-5.6-sol","input":"x","tools":[{"type":"web_search"}]}""")
+            normalize("""{"model":"gpt-6.2-sol","input":"x","tools":[{"type":"web_search"}]}""")
         }
         assertFailsWith<RequestException> {
-            normalize("""{"model":"gpt-5.6-sol","input":[{"role":"user","content":[{"type":"input_image","image_url":"http://x"}]}]}""")
+            normalize("""{"model":"gpt-6.2-sol","input":[{"role":"user","content":[{"type":"input_image","image_url":"http://x"}]}]}""")
         }
         assertFailsWith<RequestException> {
-            normalize("""{"model":"gpt-5.6-sol","input":"x","previous_response_id":"resp_1"}""")
+            normalize("""{"model":"gpt-6.2-sol","input":"x","previous_response_id":"resp_1"}""")
         }
     }
 
     @Test
     fun `preserves the client strict JSON schema`() {
         val result = normalize(
-            """{"model":"gpt-5.6-sol","input":"x","text":{"format":{"type":"json_schema","name":"review","strict":true,"schema":{"type":"object"}}}}""",
+            """{"model":"gpt-6.2-sol","input":"x","text":{"format":{"type":"json_schema","name":"review","strict":true,"schema":{"type":"object"}}}}""",
         )
         assertEquals("review", result.obj("text")?.obj("format")?.string("name"))
         assertEquals(true, result.obj("text")?.obj("format")?.boolean("strict"))
@@ -145,7 +144,7 @@ class PayloadsTest {
     fun `converts chat messages to Responses input`() {
         val result = chatToResponsesPayload(
             payload(
-                """{"model":"gpt-5.6-sol","messages":[
+                """{"model":"gpt-6.2-sol","messages":[
                     {"role":"system","content":"you are an assistant"},
                     {"role":"user","content":"hello"}
                 ],"max_tokens":500,"reasoning_effort":"low"}""",
@@ -164,7 +163,7 @@ class PayloadsTest {
     fun `extracts text content parts without serializing their JSON`() {
         val result = chatToResponsesPayload(
             payload(
-                """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":[
+                """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":[
                     {"type":"text","text":"hello "},{"type":"text","text":"world"}
                 ]}]}""",
             ),
@@ -175,7 +174,7 @@ class PayloadsTest {
         assertFailsWith<RequestException> {
             chatToResponsesPayload(
                 payload(
-                    """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":[
+                    """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":[
                         {"type":"image_url","image_url":{"url":"https://example.test/image.png"}}
                     ]}]}""",
                 ),
@@ -188,7 +187,7 @@ class PayloadsTest {
         val tools = """[{"type":"function","function":{"name":"lookup"}}]"""
         val error = assertFailsWith<RequestException> {
             chatToResponsesPayload(
-                payload("""{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"x"}],"tools":$tools}"""),
+                payload("""{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],"tools":$tools}"""),
             )
         }
         assertEquals("unsupported_parameter", error.code)
@@ -196,7 +195,7 @@ class PayloadsTest {
         assertFailsWith<RequestException> {
             chatToResponsesPayload(
                 payload(
-                    """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"x"}],
+                    """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],
                         "tools":$tools,"tool_choice":"auto"}""",
                 ),
             )
@@ -204,7 +203,7 @@ class PayloadsTest {
 
         val disabled = chatToResponsesPayload(
             payload(
-                """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"x"}],
+                """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],
                     "tools":$tools,"tool_choice":"none"}""",
             ),
         )
@@ -215,7 +214,7 @@ class PayloadsTest {
     fun `converts response_format json_schema to strict Responses format`() {
         val result = chatToResponsesPayload(
             payload(
-                """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"x"}],
+                """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"x"}],
                     "response_format":{"type":"json_schema","json_schema":{"name":"verdict","schema":{"type":"object"}}}}""",
             ),
         )
@@ -225,13 +224,13 @@ class PayloadsTest {
     @Test
     fun `converts provider response to chat completion`() {
         val response = json.parseToJsonElement(
-            """{"id":"resp_9","model":"gpt-5.6-sol","status":"completed","usage":{
+            """{"id":"resp_9","model":"gpt-6.2-sol","status":"completed","usage":{
                 "input_tokens":3,"output_tokens":4,"total_tokens":7,
                 "input_tokens_details":{"cached_tokens":2},"output_tokens_details":{"reasoning_tokens":1}
             }}""",
         ) as JsonObject
 
-        val completion = responsesToChatCompletion(response, "gpt-5.6-sol", "answer", created = 1_700_000_000)
+        val completion = responsesToChatCompletion(response, "gpt-6.2-sol", "answer", created = 1_700_000_000)
         assertEquals("chat.completion", completion.string("object"))
         assertEquals("resp_9", completion.string("id"))
         val choice = completion.array("choices").orEmpty().filterIsInstance<JsonObject>().single()
@@ -262,7 +261,7 @@ class PayloadsTest {
         for (includeUsage in listOf(false, true)) {
             val stream = responsesToChatCompletionStream(
                 response = response,
-                requestedModel = "gpt-5.6-sol",
+                requestedModel = "gpt-6.2-sol",
                 events = listOf(payload("""{"type":"response.output_text.delta","delta":"hello"}""")),
                 created = 1,
                 includeUsage = includeUsage,
@@ -293,15 +292,15 @@ class PayloadsTest {
         )
 
         assertFailsWith<UpstreamProtocolException> {
-            responsesToChatCompletion(response, "gpt-5.6-sol", "partial", created = 1)
+            responsesToChatCompletion(response, "gpt-6.2-sol", "partial", created = 1)
         }
         assertFailsWith<UpstreamProtocolException> {
-            responsesToChatCompletionStream(response, "gpt-5.6-sol", emptyList(), created = 1, includeUsage = false)
+            responsesToChatCompletionStream(response, "gpt-6.2-sol", emptyList(), created = 1, includeUsage = false)
         }
     }
 
     @Test
     fun `rejects a request without messages`() {
-        assertFailsWith<RequestException> { chatToResponsesPayload(payload("""{"model":"gpt-5.6-sol","messages":[]}""")) }
+        assertFailsWith<RequestException> { chatToResponsesPayload(payload("""{"model":"gpt-6.2-sol","messages":[]}""")) }
     }
 }

@@ -29,7 +29,7 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.ktor.server.application.Application
 import io.ktor.utils.io.readLine
-import io.ktor.utils.io.readRemaining
+import io.ktor.utils.io.readBuffer
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -101,7 +101,7 @@ private suspend fun ApplicationCall.receiveJsonObject(maxBytes: Int): JsonObject
         )
     }
 
-    val bytes = receiveChannel().readRemaining(maxBytes.toLong() + 1).readByteArray()
+    val bytes = receiveChannel().readBuffer(maxBytes.toLong() + 1).readByteArray()
     if (bytes.size > maxBytes) {
         throw RequestException(
             message = "Request body exceeds the $maxBytes byte limit",
@@ -291,7 +291,11 @@ fun Application.configureRouting(module: ApplicationModule) = routing {
                         if (events.length > MAX_STREAM_CHARACTERS) {
                             throw UpstreamProtocolException("Model provider sent more than $MAX_STREAM_CHARACTERS characters")
                         }
-                        runCatching { collector.feed(line) }
+                        try {
+                            collector.feed(line)
+                        } catch (_: UpstreamProtocolException) {
+                            // Forward provider errors verbatim even when usage cannot be collected.
+                        }
                     }
                     runCatching { collector.result() }.onSuccess { recordUsage(module, client.name, it) }
                     module.countRequest(client.name, "responses", "streamed")

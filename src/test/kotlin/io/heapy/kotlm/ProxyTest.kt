@@ -67,7 +67,7 @@ class ProxyTest {
     private suspend fun ApplicationTestBuilder.ask(
         key: String? = CLIENT_KEY,
         path: String = "/v1/responses",
-        body: String = """{"model":"gpt-5.6-sol","input":"hello"}""",
+        body: String = """{"model":"gpt-6.2-sol","input":"hello"}""",
         requestId: String? = null,
     ): HttpResponse = client.post(path) {
         key?.let { header(HttpHeaders.Authorization, "Bearer $it") }
@@ -94,7 +94,7 @@ class ProxyTest {
         val appModule = applicationModule(maxRequestBytes = 64)
         application { module(appModule) }
 
-        val response = ask(body = """{"model":"gpt-5.6-sol","input":"${"x".repeat(100)}"}""")
+        val response = ask(body = """{"model":"gpt-6.2-sol","input":"${"x".repeat(100)}"}""")
 
         assertEquals(HttpStatusCode.PayloadTooLarge, response.status)
         assertContains(response.bodyAsText(), "request_too_large")
@@ -104,7 +104,7 @@ class ProxyTest {
     fun `rejects an oversized channel body without content length`() = testApplication {
         val appModule = applicationModule(maxRequestBytes = 64)
         application { module(appModule) }
-        val payload = """{"model":"gpt-5.6-sol","input":"${"x".repeat(100)}"}"""
+        val payload = """{"model":"gpt-6.2-sol","input":"${"x".repeat(100)}"}"""
 
         val response = client.post("/v1/responses") {
             header(HttpHeaders.Authorization, "Bearer $CLIENT_KEY")
@@ -134,7 +134,7 @@ class ProxyTest {
         val appModule = applicationModule()
         application { module(appModule) }
 
-        val response = ask(body = """{"model":"gpt-5.6-sol","input":"hello","stream":true}""")
+        val response = ask(body = """{"model":"gpt-6.2-sol","input":"hello","stream":true}""")
         assertEquals(HttpStatusCode.OK, response.status)
         assertEquals(ContentType.Text.EventStream.contentType, response.contentType()?.contentType)
         val text = response.bodyAsText()
@@ -157,24 +157,23 @@ class ProxyTest {
                 headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
             )
         }
-        val appModule = applicationModule(engine = engine)
+        val appModule = applicationModule(
+            engine = engine,
+            clients = listOf(ClientConfig(name = "sql-nastya", key = CLIENT_KEY, requestsPerMinute = 100)),
+        )
         application { module(appModule) }
 
-        for ((requested, target) in listOf(
-            "gpt-5.2" to "gpt-6.1-sol",
-            "gpt-5.3-codex" to "gpt-6.1-sol",
+        val cases = listOf(
+            "gpt-5.2" to "gpt-6.2-sol",
+            "gpt-5.3-codex" to "gpt-6.2-sol",
             "gpt-5.3-codex-spark" to "gpt-6-luna",
             "gpt-5.4" to "gpt-6-sol",
             "gpt-5.4-mini" to "gpt-6-luna",
-            "gpt-5.5" to "gpt-6.1-sol",
-            "gpt-6.1-sol" to "gpt-6.1-sol",
-            "gpt-6-astra" to "gpt-6-astra",
-            "gpt-6-sol" to "gpt-6-sol",
-            "gpt-6-luna" to "gpt-6-luna",
-            "gpt-5.6-sol" to "gpt-5.6-sol",
-            "gpt-5.6-terra" to "gpt-5.6-terra",
-            "gpt-5.6-luna" to "gpt-5.6-luna",
-        )) {
+            "gpt-5.5" to "gpt-6.2-sol",
+            "gpt-5.6-sol" to "gpt-6.2-sol",
+            "gpt-5.6-terra" to "gpt-6.1-terra",
+        ) + DEFAULT_ALLOWED_MODELS.map { it to it }
+        for ((requested, target) in cases) {
             for (path in listOf("/v1/responses", "/v1/chat/completions")) {
                 for (stream in listOf(false, true)) {
                     val input = if (path == "/v1/responses") {
@@ -199,8 +198,8 @@ class ProxyTest {
                 }
             }
         }
-        assertEquals(52, upstreamModels.size)
-        assertEquals(52 * 18L, appModule.usage.consumed("sql-nastya"))
+        assertEquals(cases.size * 4, upstreamModels.size)
+        assertEquals(cases.size * 4 * 18L, appModule.usage.consumed("sql-nastya"))
     }
 
     @Test
@@ -302,7 +301,7 @@ class ProxyTest {
 
         val response = ask(
             path = "/v1/chat/completions",
-            body = """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}]}""",
+            body = """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hello"}]}""",
         )
         assertEquals(HttpStatusCode.OK, response.status)
         val body = json.parseToJsonElement(response.bodyAsText()) as JsonObject
@@ -322,7 +321,7 @@ class ProxyTest {
 
         val response = ask(
             path = "/v1/chat/completions",
-            body = """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],
+            body = """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hello"}],
                 "stream":true,"stream_options":{"include_usage":true}}""",
         )
 
@@ -367,7 +366,7 @@ class ProxyTest {
         for (stream in listOf(false, true)) {
             val response = ask(
                 path = "/v1/chat/completions",
-                body = """{"model":"gpt-5.6-sol","messages":[{"role":"user","content":"hello"}],"stream":$stream}""",
+                body = """{"model":"gpt-6.2-sol","messages":[{"role":"user","content":"hello"}],"stream":$stream}""",
             )
             assertEquals(HttpStatusCode.BadGateway, response.status)
             assertContains(response.bodyAsText(), "upstream_response_failed")
@@ -460,8 +459,8 @@ class ProxyTest {
         val models = body.array("data").orEmpty().filterIsInstance<JsonObject>()
         assertEquals(
             listOf(
-                "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
-                "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+                "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol",
+                "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna",
             ),
             models.mapNotNull { it.string("id") },
         )

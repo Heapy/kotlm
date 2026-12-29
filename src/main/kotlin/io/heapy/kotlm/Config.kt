@@ -47,12 +47,14 @@ class ConfigurationException(message: String) : RuntimeException(message)
 private fun env(name: String): String? = System.getenv(name)?.trim()?.takeIf(String::isNotEmpty)
 
 internal val DEFAULT_ALLOWED_MODELS = listOf(
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-terra",
     "gpt-6.1-sol",
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
     "gpt-5.6-luna",
 )
 
